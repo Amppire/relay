@@ -58,6 +58,7 @@ func RunServer(cfg Config) error {
 	secretService := services.NewSecretService(repo, cfg.DefaultBaseURL)
 	authService := services.NewAuthService(repo)
 	auditService := services.NewAuditService(repo)
+	sessionService := services.NewSessionService(repo)
 
 	diskStore, err := storage.NewLocalDiskStore("data/storage")
 	if err != nil {
@@ -68,17 +69,20 @@ func RunServer(cfg Config) error {
 	webhookDispatcher := services.NewWebhookDispatcher(repo)
 
 	authMw := middleware.NewAuthMiddleware(authService)
+	sessionMw := middleware.NewSessionMiddleware(sessionService)
 	apiHandler := handlers.NewAPIHandler(
 		linkService, pasteService, secretService, policyService,
 		fileService, requestService, webhookDispatcher,
-		authService, auditService,
+		authService, auditService, sessionService,
 	)
 
 	r := chi.NewRouter()
 	r.Use(chiMiddleware.RequestID)
 	r.Use(chiMiddleware.RealIP)
 	r.Use(chiMiddleware.Recoverer)
+	r.Use(security.CORSMiddleware)
 	r.Use(security.SecurityHeadersMiddleware)
+	r.Use(sessionMw.LoadSession)
 
 	// Health probes & Prometheus Metrics
 	r.Get("/health/live", apiHandler.HealthLive)
@@ -87,8 +91,18 @@ func RunServer(cfg Config) error {
 
 	// API routes
 	r.Route("/api/v1", func(r chi.Router) {
-		// Public or API-key authenticated link creation
+		r.Use(sessionMw.CSRFProtection)
+
+		// Session auth endpoints
+		r.Post("/auth/register", apiHandler.Register)
+		r.Post("/auth/login", apiHandler.Login)
+		r.Post("/auth/logout", apiHandler.Logout)
+		r.Get("/auth/me", apiHandler.Me)
+
+		// Link creation & management
+		r.With(authMw.OptionalAuth).Get("/links", apiHandler.ListLinks)
 		r.With(authMw.OptionalAuth).Post("/links", apiHandler.CreateLink)
+		r.With(authMw.OptionalAuth).Delete("/links/{id}", apiHandler.DeleteLink)
 
 		// Paste creation
 		r.With(authMw.OptionalAuth).Post("/pastes", apiHandler.CreatePaste)

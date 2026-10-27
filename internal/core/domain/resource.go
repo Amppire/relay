@@ -109,3 +109,15 @@ type Domain struct {
 	IsDefault   bool      `json:"is_default"`
 	CreatedAt   time.Time `json:"created_at"`
 }
+
+type LinkItem struct {
+	LinkID         uuid.UUID  `json:"link_id"`
+	ResourceID     uuid.UUID  `json:"resource_id"`
+	Slug           string     `json:"slug"`
+	Type           string     `json:"type"`
+	DestinationURL string     `json:"destination_url,omitempty"`
+	AccessCount    int64      `json:"access_count"`
+	MaxAccesses    *int64     `json:"max_accesses,omitempty"`
+	ExpiresAt      *time.Time `json:"expires_at,omitempty"`
+	CreatedAt      time.Time  `json:"created_at"`
+}

@@ -231,6 +231,14 @@ func (s *LinkService) ResolveAndTrack(ctx context.Context, hostname, slug string
 	return dest, resolved.Redirect.RedirectCode, nil
 }
 
+func (s *LinkService) ListLinks(ctx context.Context, workspaceID uuid.UUID) ([]domain.LinkItem, error) {
+	return s.repo.ListLinks(ctx, workspaceID)
+}
+
+func (s *LinkService) DeleteLink(ctx context.Context, linkID uuid.UUID) error {
+	return s.repo.DeleteLink(ctx, linkID)
+}
+
 func generateRandomSlug(n int) string {
 	b := make([]byte, n)
 	_, _ = rand.Read(b)

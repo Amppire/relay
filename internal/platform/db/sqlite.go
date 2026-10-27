@@ -161,6 +161,139 @@ func (r *SQLiteRepository) ListPolicies(ctx context.Context, workspaceID uuid.UU
 	return list, nil
 }
 
+func (r *SQLiteRepository) CreateUser(ctx context.Context, user *domain.User, passwordHash string) error {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	_, err = tx.ExecContext(ctx, `
+		INSERT INTO users (id, email, name, status, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?)
+	`, user.ID.String(), user.Email, user.Name, user.Status, user.CreatedAt, user.UpdatedAt)
+	if err != nil {
+		return err
+	}
+
+	_, err = tx.ExecContext(ctx, `
+		INSERT INTO user_credentials (user_id, password_hash, created_at, updated_at)
+		VALUES (?, ?, ?, ?)
+	`, user.ID.String(), passwordHash, user.CreatedAt, user.UpdatedAt)
+	if err != nil {
+		return err
+	}
+
+	var defaultWSID string
+	err = tx.QueryRowContext(ctx, "SELECT id FROM workspaces WHERE slug = 'default'").Scan(&defaultWSID)
+	if err == nil && defaultWSID != "" {
+		_, _ = tx.ExecContext(ctx, `
+			INSERT OR IGNORE INTO workspace_members (id, workspace_id, user_id, role, created_at)
+			VALUES (?, ?, ?, 'owner', ?)
+		`, uuid.New().String(), defaultWSID, user.ID.String(), user.CreatedAt)
+	}
+
+	return tx.Commit()
+}
+
+func (r *SQLiteRepository) GetUserByEmail(ctx context.Context, email string) (*domain.User, string, error) {
+	row := r.db.QueryRowContext(ctx, `
+		SELECT u.id, u.email, u.name, u.status, u.created_at, u.updated_at, c.password_hash
+		FROM users u
+		JOIN user_credentials c ON c.user_id = u.id
+		WHERE u.email = ?
+	`, email)
+
+	var id, uEmail, name, status, hash string
+	var created, updated time.Time
+	if err := row.Scan(&id, &uEmail, &name, &status, &created, &updated, &hash); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, "", domain.ErrNotFound
+		}
+		return nil, "", err
+	}
+
+	pid, _ := uuid.Parse(id)
+	user := &domain.User{
+		ID:        pid,
+		Email:     uEmail,
+		Name:      name,
+		Status:    status,
+		CreatedAt: created,
+		UpdatedAt: updated,
+	}
+	return user, hash, nil
+}
+
+func (r *SQLiteRepository) CreateSession(ctx context.Context, s *domain.Session) error {
+	_, err := r.db.ExecContext(ctx, `
+		INSERT INTO user_sessions (id, user_id, workspace_id, session_hash, csrf_secret, ip, user_agent, expires_at, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, s.ID.String(), s.UserID.String(), s.WorkspaceID.String(), s.SessionHash, s.CSRFToken, s.IP, s.UserAgent, s.ExpiresAt, s.CreatedAt)
+	return err
+}
+
+func (r *SQLiteRepository) GetSessionByHash(ctx context.Context, sessionHash string) (*domain.Session, *domain.User, error) {
+	row := r.db.QueryRowContext(ctx, `
+		SELECT 
+			s.id, s.user_id, s.workspace_id, s.session_hash, s.csrf_secret, s.ip, s.user_agent, s.expires_at, s.created_at,
+			u.id, u.email, u.name, u.status, u.created_at, u.updated_at
+		FROM user_sessions s
+		JOIN users u ON u.id = s.user_id
+		WHERE s.session_hash = ?
+	`, sessionHash)
+
+	var (
+		sID, sUserID, sWsID, sHash, csrf, ip, ua string
+		sExpires, sCreated                       time.Time
+		uID, email, name, status                 string
+		uCreated, uUpdated                       time.Time
+	)
+
+	err := row.Scan(
+		&sID, &sUserID, &sWsID, &sHash, &csrf, &ip, &ua, &sExpires, &sCreated,
+		&uID, &email, &name, &status, &uCreated, &uUpdated,
+	)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil, domain.ErrInvalidSession
+		}
+		return nil, nil, err
+	}
+
+	psid, _ := uuid.Parse(sID)
+	puid, _ := uuid.Parse(sUserID)
+	pwsid, _ := uuid.Parse(sWsID)
+
+	session := &domain.Session{
+		ID:          psid,
+		UserID:      puid,
+		WorkspaceID: pwsid,
+		SessionHash: sHash,
+		CSRFToken:   csrf,
+		IP:          ip,
+		UserAgent:   ua,
+		ExpiresAt:   sExpires,
+		CreatedAt:   sCreated,
+	}
+
+	user := &domain.User{
+		ID:        puid,
+		Email:     email,
+		Name:      name,
+		Status:    status,
+		CreatedAt: uCreated,
+		UpdatedAt: uUpdated,
+	}
+
+	return session, user, nil
+}
+
+func (r *SQLiteRepository) DeleteSession(ctx context.Context, sessionID uuid.UUID) error {
+	_, err := r.db.ExecContext(ctx, "DELETE FROM user_sessions WHERE id = ?", sessionID.String())
+	return err
+}
+
 func (r *SQLiteRepository) CreateFileLink(ctx context.Context, res *domain.Resource, link *domain.ResourceLink, file *domain.FileResource) error {
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -977,6 +1110,60 @@ func (r *SQLiteRepository) IncrementAccessCount(ctx context.Context, resourceID 
 func (r *SQLiteRepository) DeleteLink(ctx context.Context, id uuid.UUID) error {
 	_, err := r.db.ExecContext(ctx, "DELETE FROM resource_links WHERE id = ?", id.String())
 	return err
+}
+
+func (r *SQLiteRepository) ListLinks(ctx context.Context, workspaceID uuid.UUID) ([]domain.LinkItem, error) {
+	if workspaceID == uuid.Nil {
+		ws, _, err := r.GetOrCreateDefaultWorkspace(ctx)
+		if err != nil {
+			return nil, err
+		}
+		workspaceID = ws.ID
+	}
+
+	rows, err := r.db.QueryContext(ctx, `
+		SELECT 
+			l.id, l.resource_id, l.slug, res.type, COALESCE(red.destination_url, ''),
+			res.access_count, res.max_accesses, res.expires_at, l.created_at
+		FROM resource_links l
+		JOIN resources res ON res.id = l.resource_id
+		LEFT JOIN redirect_resources red ON red.resource_id = res.id
+		WHERE res.workspace_id = ?
+		ORDER BY l.created_at DESC
+	`, workspaceID.String())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var items []domain.LinkItem
+	for rows.Next() {
+		var (
+			lid, rid, slug, resType, dest string
+			accessCount                   int64
+			maxAccess                     *int64
+			expiresAt                     *time.Time
+			createdAt                     time.Time
+		)
+		if err := rows.Scan(&lid, &rid, &slug, &resType, &dest, &accessCount, &maxAccess, &expiresAt, &createdAt); err != nil {
+			return nil, err
+		}
+		plid, _ := uuid.Parse(lid)
+		prid, _ := uuid.Parse(rid)
+
+		items = append(items, domain.LinkItem{
+			LinkID:         plid,
+			ResourceID:     prid,
+			Slug:           slug,
+			Type:           resType,
+			DestinationURL: dest,
+			AccessCount:    accessCount,
+			MaxAccesses:    maxAccess,
+			ExpiresAt:      expiresAt,
+			CreatedAt:      createdAt,
+		})
+	}
+	return items, rows.Err()
 }
 
 func (r *SQLiteRepository) RecordAnalyticsEvents(ctx context.Context, events []domain.AnalyticsEvent) error {

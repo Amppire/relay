@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -47,20 +48,36 @@ func setupTestRouter(t *testing.T, dbPath string) (http.Handler, *db.SQLiteRepos
 	fileService := services.NewFileService(repo, diskStore, "http://localhost:8080")
 	requestService := services.NewRequestService(repo, "http://localhost:8080")
 	webhookDispatcher := services.NewWebhookDispatcher(repo)
+	sessionService := services.NewSessionService(repo)
 
 	authMw := middleware.NewAuthMiddleware(authService)
+	sessionMw := middleware.NewSessionMiddleware(sessionService)
 	apiHandler := handlers.NewAPIHandler(
 		linkService, pasteService, secretService, policyService,
 		fileService, requestService, webhookDispatcher,
-		authService, auditService,
+		authService, auditService, sessionService,
 	)
 
 	r := chi.NewRouter()
+	r.Use(security.CORSMiddleware)
 	r.Use(security.SecurityHeadersMiddleware)
+	r.Use(sessionMw.LoadSession)
 	r.Get("/metrics", telemetry.DefaultMetrics.Handler())
 
 	r.Route("/api/v1", func(r chi.Router) {
+		r.Use(sessionMw.CSRFProtection)
+
+		// Session auth
+		r.Post("/auth/register", apiHandler.Register)
+		r.Post("/auth/login", apiHandler.Login)
+		r.Post("/auth/logout", apiHandler.Logout)
+		r.Get("/auth/me", apiHandler.Me)
+
+		// Link creation & management
+		r.With(authMw.OptionalAuth).Get("/links", apiHandler.ListLinks)
 		r.With(authMw.OptionalAuth).Post("/links", apiHandler.CreateLink)
+		r.With(authMw.OptionalAuth).Delete("/links/{id}", apiHandler.DeleteLink)
+
 		r.With(authMw.OptionalAuth).Post("/pastes", apiHandler.CreatePaste)
 		r.With(authMw.OptionalAuth).Post("/secrets", apiHandler.CreateSecret)
 		r.With(authMw.OptionalAuth).Get("/secrets/{slug}", apiHandler.GetSecretPayload)
@@ -501,5 +518,212 @@ func TestPrometheusMetricsAndSSRFProtection(t *testing.T) {
 	// Verify CSP Header on response
 	if mRec.Header().Get("Content-Security-Policy") == "" {
 		t.Errorf("expected Content-Security-Policy header to be present")
+	}
+}
+
+func TestWebInterfaceSecurityAndCSRF(t *testing.T) {
+	router, _, cleanup := setupTestRouter(t, "test_web_auth.db")
+	defer cleanup()
+
+	// 1. CORS Preflight Check for external UI (e.g. localhost:3000)
+	corsReq := httptest.NewRequest(http.MethodOptions, "/api/v1/auth/login", nil)
+	corsReq.Header.Set("Origin", "http://localhost:3000")
+	corsReq.Header.Set("Access-Control-Request-Method", "POST")
+	corsRec := httptest.NewRecorder()
+	router.ServeHTTP(corsRec, corsReq)
+
+	if corsRec.Code != http.StatusNoContent {
+		t.Fatalf("expected 204 No Content for CORS preflight, got %d", corsRec.Code)
+	}
+	if corsRec.Header().Get("Access-Control-Allow-Origin") != "http://localhost:3000" {
+		t.Errorf("expected Access-Control-Allow-Origin header")
+	}
+	if corsRec.Header().Get("Access-Control-Allow-Credentials") != "true" {
+		t.Errorf("expected Access-Control-Allow-Credentials to be true")
+	}
+
+	// 2. User Registration
+	regBody, _ := json.Marshal(services.RegisterRequest{
+		Email:    "alice@example.com",
+		Password: "supersecretpassword123",
+		Name:     "Alice Smith",
+	})
+	regReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/register", bytes.NewReader(regBody))
+	regReq.Header.Set("Content-Type", "application/json")
+	regRec := httptest.NewRecorder()
+	router.ServeHTTP(regRec, regReq)
+
+	if regRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 Created for register, got %d: %s", regRec.Code, regRec.Body.String())
+	}
+
+	var regResp map[string]any
+	_ = json.Unmarshal(regRec.Body.Bytes(), &regResp)
+	csrfToken, ok := regResp["csrf_token"].(string)
+	if !ok || csrfToken == "" {
+		t.Fatalf("expected non-empty csrf_token in register response")
+	}
+
+	// Verify Set-Cookie header was returned with relay_session
+	cookieHeader := regRec.Header().Get("Set-Cookie")
+	if !strings.Contains(cookieHeader, "relay_session=") || !strings.Contains(cookieHeader, "HttpOnly") {
+		t.Fatalf("expected Set-Cookie with relay_session and HttpOnly, got: %s", cookieHeader)
+	}
+
+	// Extract the cookie for subsequent requests
+	cookieParts := strings.Split(cookieHeader, ";")
+	sessionCookieVal := strings.TrimPrefix(cookieParts[0], "relay_session=")
+	sessionCookie := &http.Cookie{Name: "relay_session", Value: sessionCookieVal}
+
+	// 3. Login Authentication
+	// Test Invalid Password
+	badLoginBody, _ := json.Marshal(services.LoginRequest{
+		Email:    "alice@example.com",
+		Password: "wrongpassword",
+	})
+	badLoginReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", bytes.NewReader(badLoginBody))
+	badLoginReq.Header.Set("Content-Type", "application/json")
+	badLoginRec := httptest.NewRecorder()
+	router.ServeHTTP(badLoginRec, badLoginReq)
+	if badLoginRec.Code != http.StatusUnauthorized {
+		t.Errorf("expected 401 Unauthorized for bad login, got %d", badLoginRec.Code)
+	}
+
+	// Test Valid Login
+	goodLoginBody, _ := json.Marshal(services.LoginRequest{
+		Email:    "alice@example.com",
+		Password: "supersecretpassword123",
+	})
+	goodLoginReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", bytes.NewReader(goodLoginBody))
+	goodLoginReq.Header.Set("Content-Type", "application/json")
+	goodLoginRec := httptest.NewRecorder()
+	router.ServeHTTP(goodLoginRec, goodLoginReq)
+	if goodLoginRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK for valid login, got %d: %s", goodLoginRec.Code, goodLoginRec.Body.String())
+	}
+
+	var loginResp map[string]any
+	_ = json.Unmarshal(goodLoginRec.Body.Bytes(), &loginResp)
+	csrfToken = loginResp["csrf_token"].(string)
+
+	loginCookieParts := strings.Split(goodLoginRec.Header().Get("Set-Cookie"), ";")
+	sessionCookieVal = strings.TrimPrefix(loginCookieParts[0], "relay_session=")
+	sessionCookie = &http.Cookie{Name: "relay_session", Value: sessionCookieVal}
+
+	// 4. Session Validation via /api/v1/auth/me
+	meReq := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
+	meReq.AddCookie(sessionCookie)
+	meRec := httptest.NewRecorder()
+	router.ServeHTTP(meRec, meReq)
+	if meRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK for /me with session cookie, got %d", meRec.Code)
+	}
+
+	// Unauthenticated /me must return 401
+	unauthMeReq := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
+	unauthMeRec := httptest.NewRecorder()
+	router.ServeHTTP(unauthMeRec, unauthMeReq)
+	if unauthMeRec.Code != http.StatusUnauthorized {
+		t.Errorf("expected 401 Unauthorized for /me without cookie, got %d", unauthMeRec.Code)
+	}
+
+	// 5. CSRF Protection on Mutating Requests
+	createLinkBody, _ := json.Marshal(services.CreateLinkRequest{
+		DestinationURL: "https://example.com/dashboard",
+		Slug:           "dash-web",
+	})
+
+	// Case A: Session Cookie present, NO X-CSRF-Token header -> must be rejected with 403 Forbidden
+	csrfMissingReq := httptest.NewRequest(http.MethodPost, "/api/v1/links", bytes.NewReader(createLinkBody))
+	csrfMissingReq.Header.Set("Content-Type", "application/json")
+	csrfMissingReq.AddCookie(sessionCookie)
+	csrfMissingRec := httptest.NewRecorder()
+	router.ServeHTTP(csrfMissingRec, csrfMissingReq)
+	if csrfMissingRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 Forbidden when CSRF header is missing, got %d: %s", csrfMissingRec.Code, csrfMissingRec.Body.String())
+	}
+
+	// Case B: Session Cookie present, WRONG X-CSRF-Token header -> must be rejected with 403 Forbidden
+	csrfWrongReq := httptest.NewRequest(http.MethodPost, "/api/v1/links", bytes.NewReader(createLinkBody))
+	csrfWrongReq.Header.Set("Content-Type", "application/json")
+	csrfWrongReq.Header.Set("X-CSRF-Token", "invalid_forged_token")
+	csrfWrongReq.AddCookie(sessionCookie)
+	csrfWrongRec := httptest.NewRecorder()
+	router.ServeHTTP(csrfWrongRec, csrfWrongReq)
+	if csrfWrongRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 Forbidden when CSRF token is mismatched, got %d: %s", csrfWrongRec.Code, csrfWrongRec.Body.String())
+	}
+
+	// Case C: Session Cookie present, VALID X-CSRF-Token header -> must succeed with 201 Created
+	csrfValidReq := httptest.NewRequest(http.MethodPost, "/api/v1/links", bytes.NewReader(createLinkBody))
+	csrfValidReq.Header.Set("Content-Type", "application/json")
+	csrfValidReq.Header.Set("X-CSRF-Token", csrfToken)
+	csrfValidReq.AddCookie(sessionCookie)
+	csrfValidRec := httptest.NewRecorder()
+	router.ServeHTTP(csrfValidRec, csrfValidReq)
+	if csrfValidRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 Created with valid session and CSRF token, got %d: %s", csrfValidRec.Code, csrfValidRec.Body.String())
+	}
+
+	var createdLink services.CreateLinkResponse
+	_ = json.Unmarshal(csrfValidRec.Body.Bytes(), &createdLink)
+
+	// 6. Link Management: List and Delete via Session
+	listReq := httptest.NewRequest(http.MethodGet, "/api/v1/links", nil)
+	listReq.AddCookie(sessionCookie)
+	listRec := httptest.NewRecorder()
+	router.ServeHTTP(listRec, listReq)
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK for GET /links, got %d: %s", listRec.Code, listRec.Body.String())
+	}
+
+	var links []domain.LinkItem
+	_ = json.Unmarshal(listRec.Body.Bytes(), &links)
+	if len(links) == 0 {
+		t.Fatalf("expected at least 1 link in list, got 0")
+	}
+
+	// Delete link with session + CSRF
+	delReq := httptest.NewRequest(http.MethodDelete, fmt.Sprintf("/api/v1/links/%s", createdLink.LinkID), nil)
+	delReq.Header.Set("X-CSRF-Token", csrfToken)
+	delReq.AddCookie(sessionCookie)
+	delRec := httptest.NewRecorder()
+	router.ServeHTTP(delRec, delReq)
+	if delRec.Code != http.StatusNoContent {
+		t.Fatalf("expected 204 No Content for link delete, got %d: %s", delRec.Code, delRec.Body.String())
+	}
+
+	// Verify link was removed
+	listRec2 := httptest.NewRecorder()
+	router.ServeHTTP(listRec2, listReq)
+	var linksAfter []domain.LinkItem
+	_ = json.Unmarshal(listRec2.Body.Bytes(), &linksAfter)
+	for _, l := range linksAfter {
+		if l.LinkID == createdLink.LinkID {
+			t.Errorf("link %s should have been deleted", createdLink.LinkID)
+		}
+	}
+
+	// 7. Session Logout
+	logoutReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/logout", nil)
+	logoutReq.Header.Set("X-CSRF-Token", csrfToken)
+	logoutReq.AddCookie(sessionCookie)
+	logoutRec := httptest.NewRecorder()
+	router.ServeHTTP(logoutRec, logoutReq)
+
+	if logoutRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK for logout, got %d", logoutRec.Code)
+	}
+
+	// Check cleared cookie
+	if !strings.Contains(logoutRec.Header().Get("Set-Cookie"), "Max-Age=0") && !strings.Contains(logoutRec.Header().Get("Set-Cookie"), "relay_session=;") {
+		t.Errorf("expected session cookie to be cleared on logout")
+	}
+
+	// Subsequent /me request with old session cookie must now be rejected
+	subsequentMeRec := httptest.NewRecorder()
+	router.ServeHTTP(subsequentMeRec, meReq)
+	if subsequentMeRec.Code != http.StatusUnauthorized {
+		t.Errorf("expected 401 Unauthorized after session logout, got %d", subsequentMeRec.Code)
 	}
 }

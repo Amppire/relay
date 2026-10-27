@@ -27,6 +27,7 @@ type APIHandler struct {
 	webhookDispatcher *services.WebhookDispatcher
 	authService       *services.AuthService
 	auditService      *services.AuditService
+	sessionService    *services.SessionService
 }
 
 func NewAPIHandler(
@@ -39,6 +40,7 @@ func NewAPIHandler(
 	webhookDispatcher *services.WebhookDispatcher,
 	authService *services.AuthService,
 	auditService *services.AuditService,
+	sessionService *services.SessionService,
 ) *APIHandler {
 	return &APIHandler{
 		linkService:       linkService,
@@ -50,6 +52,7 @@ func NewAPIHandler(
 		webhookDispatcher: webhookDispatcher,
 		authService:       authService,
 		auditService:      auditService,
+		sessionService:    sessionService,
 	}
 }
 
@@ -544,4 +547,140 @@ func (h *APIHandler) HealthLive(w http.ResponseWriter, r *http.Request) {
 func (h *APIHandler) HealthReady(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(`{"status":"ready"}`))
+}
+
+// POST /api/v1/auth/register
+func (h *APIHandler) Register(w http.ResponseWriter, r *http.Request) {
+	var req services.RegisterRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, `{"error":"invalid json body"}`, http.StatusBadRequest)
+		return
+	}
+
+	user, sess, rawToken, err := h.sessionService.Register(r.Context(), req, r.RemoteAddr, r.UserAgent())
+	if err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+		return
+	}
+
+	var csrfToken string
+	if sess != nil {
+		middleware.SetSessionCookie(w, r, rawToken, sess.ExpiresAt)
+		csrfToken = sess.CSRFToken
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusCreated)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"user":       user,
+		"csrf_token": csrfToken,
+	})
+}
+
+// POST /api/v1/auth/login
+func (h *APIHandler) Login(w http.ResponseWriter, r *http.Request) {
+	var req services.LoginRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, `{"error":"invalid json body"}`, http.StatusBadRequest)
+		return
+	}
+
+	sess, rawToken, user, err := h.sessionService.Login(r.Context(), req.Email, req.Password, r.RemoteAddr, r.UserAgent())
+	if err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		if errors.Is(err, domain.ErrInvalidPassword) {
+			w.WriteHeader(http.StatusUnauthorized)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "invalid email or password"})
+			return
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+		return
+	}
+
+	middleware.SetSessionCookie(w, r, rawToken, sess.ExpiresAt)
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"user":       user,
+		"csrf_token": sess.CSRFToken,
+	})
+}
+
+// POST /api/v1/auth/logout
+func (h *APIHandler) Logout(w http.ResponseWriter, r *http.Request) {
+	sess := middleware.GetSessionFromContext(r.Context())
+	if sess != nil {
+		_ = h.sessionService.Logout(r.Context(), sess.ID)
+	}
+
+	middleware.ClearSessionCookie(w, r)
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]string{"status": "logged_out"})
+}
+
+// GET /api/v1/auth/me
+func (h *APIHandler) Me(w http.ResponseWriter, r *http.Request) {
+	user := middleware.GetUserFromContext(r.Context())
+	sess := middleware.GetSessionFromContext(r.Context())
+	if user == nil || sess == nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "unauthorized"})
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"user":         user,
+		"workspace_id": sess.WorkspaceID,
+		"csrf_token":   sess.CSRFToken,
+		"expires_at":   sess.ExpiresAt,
+	})
+}
+
+// GET /api/v1/links
+func (h *APIHandler) ListLinks(w http.ResponseWriter, r *http.Request) {
+	var wsID uuid.UUID
+	if sess := middleware.GetSessionFromContext(r.Context()); sess != nil {
+		wsID = sess.WorkspaceID
+	} else if apiKey := middleware.GetAPIKeyFromContext(r.Context()); apiKey != nil {
+		wsID = apiKey.WorkspaceID
+	}
+
+	links, err := h.linkService.ListLinks(r.Context(), wsID)
+	if err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+		return
+	}
+
+	if links == nil {
+		links = []domain.LinkItem{}
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(links)
+}
+
+// DELETE /api/v1/links/{id}
+func (h *APIHandler) DeleteLink(w http.ResponseWriter, r *http.Request) {
+	idStr := chi.URLParam(r, "id")
+	id, err := uuid.Parse(idStr)
+	if err != nil {
+		http.Error(w, `{"error":"invalid link id"}`, http.StatusBadRequest)
+		return
+	}
+
+	if err := h.linkService.DeleteLink(r.Context(), id); err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+		return
+	}
+
+	w.WriteHeader(http.StatusNoContent)
 }

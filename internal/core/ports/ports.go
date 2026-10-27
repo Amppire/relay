@@ -44,6 +44,14 @@ type Repository interface {
 	GetResourceByID(ctx context.Context, id uuid.UUID) (*domain.Resource, error)
 	IncrementAccessCount(ctx context.Context, resourceID uuid.UUID) error
 	DeleteLink(ctx context.Context, id uuid.UUID) error
+	ListLinks(ctx context.Context, workspaceID uuid.UUID) ([]domain.LinkItem, error)
+
+	// Users & Sessions
+	CreateUser(ctx context.Context, user *domain.User, passwordHash string) error
+	GetUserByEmail(ctx context.Context, email string) (*domain.User, string, error) // returns user and password_hash
+	CreateSession(ctx context.Context, session *domain.Session) error
+	GetSessionByHash(ctx context.Context, sessionHash string) (*domain.Session, *domain.User, error)
+	DeleteSession(ctx context.Context, sessionID uuid.UUID) error
 
 	// Files
 	CreateFileLink(ctx context.Context, res *domain.Resource, link *domain.ResourceLink, file *domain.FileResource) error

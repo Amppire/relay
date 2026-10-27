@@ -23,10 +23,15 @@ func NewAuthMiddleware(authService *services.AuthService) *AuthMiddleware {
 	return &AuthMiddleware{authService: authService}
 }
 
-// RequireScope validates the Bearer token and ensures the requested scope is permitted.
+// RequireScope validates the Bearer token or active User session and ensures the requested scope is permitted.
 func (m *AuthMiddleware) RequireScope(scope string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if user := GetUserFromContext(r.Context()); user != nil {
+				next.ServeHTTP(w, r)
+				return
+			}
+
 			authHeader := r.Header.Get("Authorization")
 			if authHeader == "" {
 				http.Error(w, `{"error":"missing authorization header"}`, http.StatusUnauthorized)
