@@ -2,10 +2,16 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
+)
+
+var (
+	ErrPathTraversal = errors.New("invalid storage key: path traversal detected")
 )
 
 type ObjectStore interface {
@@ -20,14 +26,34 @@ type LocalDiskStore struct {
 }
 
 func NewLocalDiskStore(baseDir string) (*LocalDiskStore, error) {
-	if err := os.MkdirAll(baseDir, 0700); err != nil {
+	absBase, err := filepath.Abs(baseDir)
+	if err != nil {
+		return nil, fmt.Errorf("resolve storage dir: %w", err)
+	}
+	if err := os.MkdirAll(absBase, 0700); err != nil {
 		return nil, fmt.Errorf("create storage dir: %w", err)
 	}
-	return &LocalDiskStore{baseDir: baseDir}, nil
+	return &LocalDiskStore{baseDir: absBase}, nil
+}
+
+func (s *LocalDiskStore) safePath(key string) (string, error) {
+	cleanKey := filepath.Clean(key)
+	if strings.HasPrefix(cleanKey, "..") || strings.HasPrefix(cleanKey, "/") || strings.HasPrefix(cleanKey, "\\") {
+		return "", ErrPathTraversal
+	}
+	targetPath := filepath.Clean(filepath.Join(s.baseDir, cleanKey))
+	if !strings.HasPrefix(targetPath, s.baseDir+string(filepath.Separator)) && targetPath != s.baseDir {
+		return "", ErrPathTraversal
+	}
+	return targetPath, nil
 }
 
 func (s *LocalDiskStore) PutObject(ctx context.Context, key string, r io.Reader) error {
-	path := filepath.Join(s.baseDir, filepath.Clean(key))
+	path, err := s.safePath(key)
+	if err != nil {
+		return err
+	}
+
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err
 	}
@@ -43,11 +69,17 @@ func (s *LocalDiskStore) PutObject(ctx context.Context, key string, r io.Reader)
 }
 
 func (s *LocalDiskStore) GetObject(ctx context.Context, key string) (io.ReadCloser, error) {
-	path := filepath.Join(s.baseDir, filepath.Clean(key))
+	path, err := s.safePath(key)
+	if err != nil {
+		return nil, err
+	}
 	return os.Open(path)
 }
 
 func (s *LocalDiskStore) DeleteObject(ctx context.Context, key string) error {
-	path := filepath.Join(s.baseDir, filepath.Clean(key))
+	path, err := s.safePath(key)
+	if err != nil {
+		return err
+	}
 	return os.Remove(path)
 }

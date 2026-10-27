@@ -87,8 +87,8 @@ func (m *SessionMiddleware) CSRFProtection(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
-			// If programmatic request with Authorization header, CSRF does not apply
-			if r.Header.Get("Authorization") != "" {
+			// If request is authenticated via a verified API Key, CSRF does not apply (no ambient credentials)
+			if apiKey := GetAPIKeyFromContext(r.Context()); apiKey != nil {
 				next.ServeHTTP(w, r)
 				return
 			}

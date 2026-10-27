@@ -8,6 +8,7 @@ import (
 	"html"
 	"io"
 	"net/http"
+	"path/filepath"
 	"strings"
 
 	"github.com/go-chi/chi/v5"
@@ -394,7 +395,17 @@ func (h *APIHandler) DownloadFile(w http.ResponseWriter, r *http.Request) {
 	}
 	defer rc.Close()
 
-	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"%s\"", fileMeta.Filename))
+	safeFilename := filepath.Base(fileMeta.Filename)
+	safeFilename = strings.ReplaceAll(safeFilename, "\"", "")
+	safeFilename = strings.ReplaceAll(safeFilename, "\r", "")
+	safeFilename = strings.ReplaceAll(safeFilename, "\n", "")
+	if safeFilename == "" || safeFilename == "." {
+		safeFilename = "download.bin"
+	}
+
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"%s\"", safeFilename))
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Relay-Checksum", fileMeta.SHA256Hash)
 	w.WriteHeader(http.StatusOK)
 	_, _ = io.Copy(w, rc)

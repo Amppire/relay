@@ -2,6 +2,7 @@ package handlers_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -65,6 +66,7 @@ func setupTestRouter(t *testing.T, dbPath string) (http.Handler, *db.SQLiteRepos
 	r.Get("/metrics", telemetry.DefaultMetrics.Handler())
 
 	r.Route("/api/v1", func(r chi.Router) {
+		r.Use(authMw.OptionalAuth)
 		r.Use(sessionMw.CSRFProtection)
 
 		// Session auth
@@ -74,15 +76,15 @@ func setupTestRouter(t *testing.T, dbPath string) (http.Handler, *db.SQLiteRepos
 		r.Get("/auth/me", apiHandler.Me)
 
 		// Link creation & management
-		r.With(authMw.OptionalAuth).Get("/links", apiHandler.ListLinks)
-		r.With(authMw.OptionalAuth).Post("/links", apiHandler.CreateLink)
-		r.With(authMw.OptionalAuth).Delete("/links/{id}", apiHandler.DeleteLink)
+		r.Get("/links", apiHandler.ListLinks)
+		r.Post("/links", apiHandler.CreateLink)
+		r.Delete("/links/{id}", apiHandler.DeleteLink)
 
-		r.With(authMw.OptionalAuth).Post("/pastes", apiHandler.CreatePaste)
-		r.With(authMw.OptionalAuth).Post("/secrets", apiHandler.CreateSecret)
-		r.With(authMw.OptionalAuth).Get("/secrets/{slug}", apiHandler.GetSecretPayload)
-		r.With(authMw.OptionalAuth).Post("/files", apiHandler.UploadFile)
-		r.With(authMw.OptionalAuth).Post("/requests", apiHandler.CreateRequestPortal)
+		r.Post("/pastes", apiHandler.CreatePaste)
+		r.Post("/secrets", apiHandler.CreateSecret)
+		r.Get("/secrets/{slug}", apiHandler.GetSecretPayload)
+		r.Post("/files", apiHandler.UploadFile)
+		r.Post("/requests", apiHandler.CreateRequestPortal)
 		r.Post("/requests/{slug}/fulfill", apiHandler.FulfillRequest)
 		r.With(authMw.RequireScope("policy:write")).Post("/policies", apiHandler.CreatePolicy)
 		r.With(authMw.RequireScope("policy:read")).Get("/policies", apiHandler.ListPolicies)
@@ -725,5 +727,123 @@ func TestWebInterfaceSecurityAndCSRF(t *testing.T) {
 	router.ServeHTTP(subsequentMeRec, meReq)
 	if subsequentMeRec.Code != http.StatusUnauthorized {
 		t.Errorf("expected 401 Unauthorized after session logout, got %d", subsequentMeRec.Code)
+	}
+}
+
+func TestStoragePathTraversalProtection(t *testing.T) {
+	store, err := storage.NewLocalDiskStore("test_data/traversal_test")
+	if err != nil {
+		t.Fatalf("failed to init store: %v", err)
+	}
+	defer os.RemoveAll("test_data/traversal_test")
+
+	ctx := context.Background()
+
+	// Traversal attempt with ../
+	err = store.PutObject(ctx, "../../evil.txt", strings.NewReader("malicious content"))
+	if err == nil {
+		t.Fatalf("expected path traversal error on PutObject with ../, got nil")
+	}
+
+	// Traversal attempt on GetObject
+	_, err = store.GetObject(ctx, "../../../etc/passwd")
+	if err == nil {
+		t.Fatalf("expected path traversal error on GetObject, got nil")
+	}
+
+	// Traversal attempt on DeleteObject
+	err = store.DeleteObject(ctx, "/etc/shadow")
+	if err == nil {
+		t.Fatalf("expected path traversal error on DeleteObject, got nil")
+	}
+}
+
+func TestRateLimiterMiddleware(t *testing.T) {
+	// Create limiter with capacity 2 per minute
+	limiter := security.NewRateLimiter(2, 1*time.Minute)
+	handler := limiter.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	req := httptest.NewRequest(http.MethodGet, "/test", nil)
+	req.RemoteAddr = "198.51.100.5:1234"
+
+	// Request 1: Allowed
+	rec1 := httptest.NewRecorder()
+	handler.ServeHTTP(rec1, req)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK for request 1, got %d", rec1.Code)
+	}
+
+	// Request 2: Allowed
+	rec2 := httptest.NewRecorder()
+	handler.ServeHTTP(rec2, req)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK for request 2, got %d", rec2.Code)
+	}
+
+	// Request 3: Blocked with 429
+	rec3 := httptest.NewRecorder()
+	handler.ServeHTTP(rec3, req)
+	if rec3.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 Too Many Requests for request 3, got %d", rec3.Code)
+	}
+	if rec3.Header().Get("Retry-After") == "" {
+		t.Errorf("expected Retry-After header on 429 response")
+	}
+}
+
+func TestPasswordLengthLimitsAndTimingSafety(t *testing.T) {
+	router, _, cleanup := setupTestRouter(t, "test_sec_hardening.db")
+	defer cleanup()
+
+	// 1. Password > 72 characters should be rejected
+	longPass := strings.Repeat("A", 73)
+	regBody, _ := json.Marshal(services.RegisterRequest{
+		Email:    "bob@example.com",
+		Password: longPass,
+		Name:     "Bob",
+	})
+	regReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/register", bytes.NewReader(regBody))
+	regReq.Header.Set("Content-Type", "application/json")
+	regRec := httptest.NewRecorder()
+	router.ServeHTTP(regRec, regReq)
+
+	if regRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 Bad Request for password > 72 chars, got %d", regRec.Code)
+	}
+
+	// 2. Webhook SSRF validation rejection
+	whBody, _ := json.Marshal(services.CreateWebhookRequest{
+		URL:    "http://169.254.169.254/webhook",
+		Events: []string{"link.accessed"},
+	})
+	whReq := httptest.NewRequest(http.MethodPost, "/api/v1/webhooks", bytes.NewReader(whBody))
+	whReq.Header.Set("Content-Type", "application/json")
+	whRec := httptest.NewRecorder()
+	router.ServeHTTP(whRec, whReq)
+
+	// Since unauthenticated without session or api key, returns 401 or if authenticated returns error
+	// Let's test with API Key
+	keyReqBody, _ := json.Marshal(services.CreateAPIKeyRequest{
+		Name:   "Admin Key",
+		Scopes: []string{"*"},
+	})
+	keyReq := httptest.NewRequest(http.MethodPost, "/api/v1/api-keys", bytes.NewReader(keyReqBody))
+	keyReq.Header.Set("Content-Type", "application/json")
+	keyRec := httptest.NewRecorder()
+	router.ServeHTTP(keyRec, keyReq)
+
+	var keyResp services.CreateAPIKeyResponse
+	_ = json.Unmarshal(keyRec.Body.Bytes(), &keyResp)
+
+	whAuthReq := httptest.NewRequest(http.MethodPost, "/api/v1/webhooks", bytes.NewReader(whBody))
+	whAuthReq.Header.Set("Content-Type", "application/json")
+	whAuthReq.Header.Set("Authorization", fmt.Sprintf("Bearer %s", keyResp.Token))
+	whAuthRec := httptest.NewRecorder()
+	router.ServeHTTP(whAuthRec, whAuthReq)
+
+	if whAuthRec.Code != http.StatusBadRequest && whAuthRec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected SSRF rejection for metadata webhook URL, got %d", whAuthRec.Code)
 	}
 }

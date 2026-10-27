@@ -29,6 +29,10 @@ type SessionService struct {
 	repo ports.Repository
 }
 
+var (
+	dummyBcryptHash, _ = bcrypt.GenerateFromPassword([]byte("timing-mitigation-dummy-password"), bcrypt.DefaultCost)
+)
+
 func NewSessionService(repo ports.Repository) *SessionService {
 	return &SessionService{repo: repo}
 }
@@ -41,6 +45,9 @@ func (s *SessionService) Register(ctx context.Context, req RegisterRequest, ip, 
 
 	if len(req.Password) < 8 {
 		return nil, nil, "", fmt.Errorf("password must be at least 8 characters")
+	}
+	if len(req.Password) > 72 {
+		return nil, nil, "", fmt.Errorf("password cannot exceed 72 characters")
 	}
 
 	name := strings.TrimSpace(req.Name)
@@ -80,6 +87,8 @@ func (s *SessionService) Login(ctx context.Context, email, password, ip, userAge
 	user, passwordHash, err := s.repo.GetUserByEmail(ctx, email)
 	if err != nil {
 		if errors.Is(err, domain.ErrNotFound) {
+			// Perform dummy bcrypt comparison to ensure constant time and prevent email enumeration
+			_ = bcrypt.CompareHashAndPassword(dummyBcryptHash, []byte(password))
 			return nil, "", nil, domain.ErrInvalidPassword
 		}
 		return nil, "", nil, err

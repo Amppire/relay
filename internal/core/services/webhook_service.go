@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/relay/relay/internal/core/domain"
 	"github.com/relay/relay/internal/core/ports"
+	"github.com/relay/relay/internal/platform/security"
 )
 
 type CreateWebhookRequest struct {
@@ -27,16 +28,18 @@ type WebhookDispatcher struct {
 
 func NewWebhookDispatcher(repo ports.Repository) *WebhookDispatcher {
 	return &WebhookDispatcher{
-		repo: repo,
-		client: &http.Client{
-			Timeout: 5 * time.Second,
-		},
+		repo:   repo,
+		client: security.NewSSRFSafeHTTPClient(5 * time.Second),
 	}
 }
 
 func (d *WebhookDispatcher) RegisterWebhook(ctx context.Context, req CreateWebhookRequest) (*domain.Webhook, error) {
 	if req.URL == "" {
 		return nil, fmt.Errorf("url cannot be empty")
+	}
+
+	if err := security.ValidateDestinationURL(req.URL); err != nil {
+		return nil, fmt.Errorf("invalid webhook url: %w", err)
 	}
 
 	wsID := uuid.Nil

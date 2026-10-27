@@ -2,6 +2,7 @@ package security
 
 import (
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 )
@@ -22,11 +23,12 @@ func CORSMiddleware(next http.Handler) http.Handler {
 		if origin == "" {
 			return false
 		}
-		// Local development hosts
-		if strings.HasPrefix(origin, "http://localhost:") ||
-			strings.HasPrefix(origin, "http://127.0.0.1:") ||
-			strings.HasPrefix(origin, "https://localhost:") ||
-			strings.HasPrefix(origin, "https://127.0.0.1:") {
+		u, err := url.Parse(origin)
+		if err != nil || u.Host == "" {
+			return false
+		}
+		hostname := strings.ToLower(u.Hostname())
+		if hostname == "localhost" || hostname == "127.0.0.1" || hostname == "::1" {
 			return true
 		}
 		// Configured explicit origins

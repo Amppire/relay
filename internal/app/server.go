@@ -89,31 +89,35 @@ func RunServer(cfg Config) error {
 	r.Get("/health/ready", apiHandler.HealthReady)
 	r.Get("/metrics", telemetry.DefaultMetrics.Handler())
 
+	loginLimiter := security.NewRateLimiter(15, 1*time.Minute)
+	registerLimiter := security.NewRateLimiter(10, 1*time.Minute)
+
 	// API routes
 	r.Route("/api/v1", func(r chi.Router) {
+		r.Use(authMw.OptionalAuth)
 		r.Use(sessionMw.CSRFProtection)
 
-		// Session auth endpoints
-		r.Post("/auth/register", apiHandler.Register)
-		r.Post("/auth/login", apiHandler.Login)
+		// Session auth endpoints with rate limiting
+		r.With(registerLimiter.Middleware).Post("/auth/register", apiHandler.Register)
+		r.With(loginLimiter.Middleware).Post("/auth/login", apiHandler.Login)
 		r.Post("/auth/logout", apiHandler.Logout)
 		r.Get("/auth/me", apiHandler.Me)
 
 		// Link creation & management
-		r.With(authMw.OptionalAuth).Get("/links", apiHandler.ListLinks)
-		r.With(authMw.OptionalAuth).Post("/links", apiHandler.CreateLink)
-		r.With(authMw.OptionalAuth).Delete("/links/{id}", apiHandler.DeleteLink)
+		r.Get("/links", apiHandler.ListLinks)
+		r.Post("/links", apiHandler.CreateLink)
+		r.Delete("/links/{id}", apiHandler.DeleteLink)
 
 		// Paste creation
-		r.With(authMw.OptionalAuth).Post("/pastes", apiHandler.CreatePaste)
+		r.Post("/pastes", apiHandler.CreatePaste)
 
 		// Zero-knowledge secret creation & payload burn
-		r.With(authMw.OptionalAuth).Post("/secrets", apiHandler.CreateSecret)
-		r.With(authMw.OptionalAuth).Get("/secrets/{slug}", apiHandler.GetSecretPayload)
+		r.Post("/secrets", apiHandler.CreateSecret)
+		r.Get("/secrets/{slug}", apiHandler.GetSecretPayload)
 
 		// Encrypted Files & Asymmetric Requests
-		r.With(authMw.OptionalAuth).Post("/files", apiHandler.UploadFile)
-		r.With(authMw.OptionalAuth).Post("/requests", apiHandler.CreateRequestPortal)
+		r.Post("/files", apiHandler.UploadFile)
+		r.Post("/requests", apiHandler.CreateRequestPortal)
 		r.Post("/requests/{slug}/fulfill", apiHandler.FulfillRequest)
 
 		// Access Policies & Webhooks
