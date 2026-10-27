@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/relay/relay/internal/core/domain"
 	"github.com/relay/relay/internal/core/ports"
+	"github.com/relay/relay/internal/platform/security"
 )
 
 type CreateLinkRequest struct {
@@ -56,6 +57,10 @@ func NewLinkService(repo ports.Repository, policyService *PolicyService, cache p
 func (s *LinkService) CreateRedirect(ctx context.Context, req CreateLinkRequest) (*CreateLinkResponse, error) {
 	if req.DestinationURL == "" {
 		return nil, fmt.Errorf("destination_url cannot be empty")
+	}
+
+	if err := security.ValidateDestinationURL(req.DestinationURL); err != nil {
+		return nil, fmt.Errorf("invalid destination: %w", err)
 	}
 
 	ws, defaultDomain, err := s.repo.GetOrCreateDefaultWorkspace(ctx)

@@ -18,7 +18,9 @@ import (
 	"github.com/relay/relay/internal/platform/analytics"
 	"github.com/relay/relay/internal/platform/cache"
 	"github.com/relay/relay/internal/platform/db"
+	"github.com/relay/relay/internal/platform/security"
 	"github.com/relay/relay/internal/platform/storage"
+	"github.com/relay/relay/internal/platform/telemetry"
 )
 
 type Config struct {
@@ -76,10 +78,12 @@ func RunServer(cfg Config) error {
 	r.Use(chiMiddleware.RequestID)
 	r.Use(chiMiddleware.RealIP)
 	r.Use(chiMiddleware.Recoverer)
+	r.Use(security.SecurityHeadersMiddleware)
 
-	// Health probes
+	// Health probes & Prometheus Metrics
 	r.Get("/health/live", apiHandler.HealthLive)
 	r.Get("/health/ready", apiHandler.HealthReady)
+	r.Get("/metrics", telemetry.DefaultMetrics.Handler())
 
 	// API routes
 	r.Route("/api/v1", func(r chi.Router) {

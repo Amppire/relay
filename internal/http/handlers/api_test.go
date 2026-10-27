@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -19,7 +20,9 @@ import (
 	"github.com/relay/relay/internal/platform/cache"
 	"github.com/relay/relay/internal/platform/crypto"
 	"github.com/relay/relay/internal/platform/db"
+	"github.com/relay/relay/internal/platform/security"
 	"github.com/relay/relay/internal/platform/storage"
+	"github.com/relay/relay/internal/platform/telemetry"
 )
 
 func setupTestRouter(t *testing.T, dbPath string) (http.Handler, *db.SQLiteRepository, func()) {
@@ -53,6 +56,9 @@ func setupTestRouter(t *testing.T, dbPath string) (http.Handler, *db.SQLiteRepos
 	)
 
 	r := chi.NewRouter()
+	r.Use(security.SecurityHeadersMiddleware)
+	r.Get("/metrics", telemetry.DefaultMetrics.Handler())
+
 	r.Route("/api/v1", func(r chi.Router) {
 		r.With(authMw.OptionalAuth).Post("/links", apiHandler.CreateLink)
 		r.With(authMw.OptionalAuth).Post("/pastes", apiHandler.CreatePaste)
@@ -457,5 +463,43 @@ func TestAsymmetricRequestPortal(t *testing.T) {
 
 	if dropRec2.Code != http.StatusConflict {
 		t.Errorf("expected 409 Conflict on duplicate fulfill, got %d", dropRec2.Code)
+	}
+}
+
+
+func TestPrometheusMetricsAndSSRFProtection(t *testing.T) {
+	router, _, cleanup := setupTestRouter(t, "test_v10.db")
+	defer cleanup()
+
+	// 1. Check Prometheus /metrics endpoint
+	mReq := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	mRec := httptest.NewRecorder()
+	router.ServeHTTP(mRec, mReq)
+
+	if mRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK for /metrics, got %d", mRec.Code)
+	}
+
+	metricsBody := mRec.Body.String()
+	if !strings.Contains(metricsBody, "relay_http_requests_total") {
+		t.Errorf("expected metrics to include relay_http_requests_total")
+	}
+
+	// 2. SSRF Protection: Attempt to create link targeting internal IP (127.0.0.1 or 169.254.169.254)
+	ssrfReqBody, _ := json.Marshal(services.CreateLinkRequest{
+		DestinationURL: "http://169.254.169.254/latest/meta-data/",
+		Slug:           "evil-metadata",
+	})
+	ssrfReq := httptest.NewRequest(http.MethodPost, "/api/v1/links", bytes.NewReader(ssrfReqBody))
+	ssrfRec := httptest.NewRecorder()
+	router.ServeHTTP(ssrfRec, ssrfReq)
+
+	if ssrfRec.Code != http.StatusInternalServerError && ssrfRec.Code != http.StatusBadRequest {
+		t.Errorf("expected rejection for cloud metadata SSRF, got %d", ssrfRec.Code)
+	}
+
+	// Verify CSP Header on response
+	if mRec.Header().Get("Content-Security-Policy") == "" {
+		t.Errorf("expected Content-Security-Policy header to be present")
 	}
 }
