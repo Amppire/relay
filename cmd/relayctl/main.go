@@ -491,7 +491,7 @@ func runKeysCmd(args []string) {
 	case "create":
 		fs := flag.NewFlagSet("keys create", flag.ExitOnError)
 		name := fs.String("name", "cli-key", "Name of the API key")
-		scopes := fs.String("scopes", "*", "Comma-separated scopes")
+		scopes := fs.String("scopes", "", "Comma-separated scopes (omit to inherit caller's scopes)")
 		endpointFlag := fs.String("endpoint", "", "Relay server address")
 		tokenFlag := fs.String("token", "", "Bearer API key with api_key:write scope (or set RELAY_API_KEY / active profile)")
 		_ = fs.Parse(args[1:])
@@ -499,16 +499,17 @@ func runKeysCmd(args []string) {
 		endpoint, token := ResolveTarget(*endpointFlag, *tokenFlag)
 		if token == "" {
 			fmt.Fprintln(os.Stderr, "Error: authentication required to create API keys.")
-			fmt.Fprintln(os.Stderr, "Pass --token, set RELAY_API_KEY, or configure a profile with 'relayctl config set'.")
-			fmt.Fprintln(os.Stderr, "To bootstrap your first key, register/login via POST /api/v1/auth/register or /api/v1/auth/login and call POST /api/v1/api-keys with your session cookie and X-CSRF-Token.")
+			fmt.Fprintln(os.Stderr, "Pass --token, set RELAY_API_KEY, or save a token with 'relayctl config set-token <token>'.")
+			fmt.Fprintln(os.Stderr, "Note: bootstrapping your first API key requires registering/logging in via HTTP (POST /api/v1/auth/register or /api/v1/auth/login) and calling POST /api/v1/api-keys with your session cookie and X-CSRF-Token.")
 			os.Exit(1)
 		}
 
-		rawScopes := strings.Split(*scopes, ",")
-		scopeList := make([]string, 0, len(rawScopes))
-		for _, s := range rawScopes {
-			if trimmed := strings.TrimSpace(s); trimmed != "" {
-				scopeList = append(scopeList, trimmed)
+		var scopeList []string
+		if strings.TrimSpace(*scopes) != "" {
+			for _, s := range strings.Split(*scopes, ",") {
+				if trimmed := strings.TrimSpace(s); trimmed != "" {
+					scopeList = append(scopeList, trimmed)
+				}
 			}
 		}
 		payload, _ := json.Marshal(services.CreateAPIKeyRequest{
