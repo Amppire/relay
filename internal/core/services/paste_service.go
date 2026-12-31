@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/relay/relay/internal/core/domain"
 	"github.com/relay/relay/internal/core/ports"
+	"github.com/relay/relay/internal/platform/telemetry"
 )
 
 type CreatePasteRequest struct {
@@ -116,6 +117,7 @@ func (s *PasteService) CreatePaste(ctx context.Context, req CreatePasteRequest, 
 	if err := s.repo.CreatePasteLink(ctx, res, link, paste); err != nil {
 		return nil, err
 	}
+	telemetry.DefaultMetrics.IncPastesCreated()
 
 	// Record audit event
 	_ = s.repo.RecordAuditEvent(ctx, &domain.AuditEvent{

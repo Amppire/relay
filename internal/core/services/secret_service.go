@@ -11,6 +11,7 @@ import (
 	"github.com/relay/relay/internal/core/domain"
 	"github.com/relay/relay/internal/core/ports"
 	"github.com/relay/relay/internal/platform/crypto"
+	"github.com/relay/relay/internal/platform/telemetry"
 )
 
 type CreateSecretRequest struct {
@@ -221,6 +222,7 @@ func (s *SecretService) FetchAndBurn(ctx context.Context, hostname, slug string,
 		if err != nil {
 			return nil, err
 		}
+		telemetry.DefaultMetrics.IncSecretBurns()
 		_ = s.repo.IncrementAccessCount(ctx, resolved.Resource.ID)
 	} else {
 		secret = resolved.Secret

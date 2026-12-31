@@ -41,6 +41,14 @@ func (m *MetricsCollector) IncPolicyDecisions(denied bool) {
 	}
 }
 
+// Middleware increments the HTTP request counter for every processed request.
+func (m *MetricsCollector) Middleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		m.IncHTTPRequests()
+		next.ServeHTTP(w, r)
+	})
+}
+
 // Handler returns Prometheus-compatible metrics exposition
 func (m *MetricsCollector) Handler() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {

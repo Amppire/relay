@@ -12,9 +12,11 @@ import (
 	"github.com/relay/relay/internal/core/domain"
 	"github.com/relay/relay/internal/core/ports"
 	"github.com/relay/relay/internal/platform/security"
+	"github.com/relay/relay/internal/platform/telemetry"
 )
 
 type CreateLinkRequest struct {
+	WorkspaceID    uuid.UUID  `json:"-"`
 	DestinationURL string     `json:"destination_url"`
 	Slug           string     `json:"slug,omitempty"`
 	Hostname       string     `json:"hostname,omitempty"`
@@ -56,16 +58,21 @@ func NewLinkService(repo ports.Repository, policyService *PolicyService, cache p
 
 func (s *LinkService) CreateRedirect(ctx context.Context, req CreateLinkRequest) (*CreateLinkResponse, error) {
 	if req.DestinationURL == "" {
-		return nil, fmt.Errorf("destination_url cannot be empty")
+		return nil, fmt.Errorf("%w: destination_url cannot be empty", security.ErrInvalidDestinationURL)
 	}
 
-	if err := security.ValidateDestinationURL(req.DestinationURL); err != nil {
+	if err := security.ValidateDestinationURL(ctx, req.DestinationURL); err != nil {
 		return nil, fmt.Errorf("invalid destination: %w", err)
 	}
 
 	ws, defaultDomain, err := s.repo.GetOrCreateDefaultWorkspace(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("resolve workspace: %w", err)
+	}
+
+	workspaceID := ws.ID
+	if req.WorkspaceID != uuid.Nil {
+		workspaceID = req.WorkspaceID
 	}
 
 	domainID := defaultDomain.ID
@@ -96,7 +103,7 @@ func (s *LinkService) CreateRedirect(ctx context.Context, req CreateLinkRequest)
 
 	res := &domain.Resource{
 		ID:          resourceID,
-		WorkspaceID: ws.ID,
+		WorkspaceID: workspaceID,
 		PolicyID:    req.PolicyID,
 		Type:        domain.ResourceTypeRedirect,
 		Status:      domain.StatusActive,
@@ -205,6 +212,7 @@ func (s *LinkService) ResolveAndTrack(ctx context.Context, hostname, slug string
 
 	// Increment access count asynchronously or atomically
 	_ = s.repo.IncrementAccessCount(ctx, resolved.Resource.ID)
+	telemetry.DefaultMetrics.IncRedirects()
 
 	// Async analytics
 	if s.analyticsBuffer != nil {
@@ -235,8 +243,16 @@ func (s *LinkService) ListLinks(ctx context.Context, workspaceID uuid.UUID) ([]d
 	return s.repo.ListLinks(ctx, workspaceID)
 }
 
-func (s *LinkService) DeleteLink(ctx context.Context, linkID uuid.UUID) error {
-	return s.repo.DeleteLink(ctx, linkID)
+func (s *LinkService) DeleteLink(ctx context.Context, workspaceID, linkID uuid.UUID) error {
+	domainID, slug, err := s.repo.DeleteLink(ctx, workspaceID, linkID)
+	if err != nil {
+		return err
+	}
+	if s.cache != nil && domainID != uuid.Nil && slug != "" {
+		cacheKey := fmt.Sprintf("%s:%s", domainID.String(), slug)
+		s.cache.Delete(ctx, cacheKey)
+	}
+	return nil
 }
 
 func generateRandomSlug(n int) string {
