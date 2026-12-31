@@ -1109,6 +1109,59 @@ func TestLinkAndAPIKeyAuthorizationAndWorkspaceIsolation(t *testing.T) {
 		t.Errorf("expected child key scopes to inherit [api_key:write], got %v", childResp.Scopes)
 	}
 
+	// Key with ["api_key:write", "link:*"] must NOT be able to inject comma-separated wildcard ("link:read,*")
+	linkStarKeyBody, _ := json.Marshal(services.CreateAPIKeyRequest{Name: "link-star-mgr", Scopes: []string{"api_key:write", "link:*"}})
+	linkStarKeyReq := httptest.NewRequest(http.MethodPost, "/api/v1/api-keys", bytes.NewReader(linkStarKeyBody))
+	linkStarKeyReq.Header.Set("Content-Type", "application/json")
+	linkStarKeyReq.Header.Set("X-CSRF-Token", aliceCSRF)
+	linkStarKeyReq.AddCookie(aliceCookie)
+	linkStarKeyRec := httptest.NewRecorder()
+	router.ServeHTTP(linkStarKeyRec, linkStarKeyReq)
+	var linkStarKeyResp services.CreateAPIKeyResponse
+	_ = json.Unmarshal(linkStarKeyRec.Body.Bytes(), &linkStarKeyResp)
+
+	commaInjectBody, _ := json.Marshal(services.CreateAPIKeyRequest{Name: "comma-inject", Scopes: []string{"link:read,*"}})
+	commaInjectReq := httptest.NewRequest(http.MethodPost, "/api/v1/api-keys", bytes.NewReader(commaInjectBody))
+	commaInjectReq.Header.Set("Content-Type", "application/json")
+	commaInjectReq.Header.Set("Authorization", "Bearer "+linkStarKeyResp.Token)
+	commaInjectRec := httptest.NewRecorder()
+	router.ServeHTTP(commaInjectRec, commaInjectReq)
+	if commaInjectRec.Code != http.StatusBadRequest && commaInjectRec.Code != http.StatusForbidden {
+		t.Errorf("expected 400 or 403 for comma-injected scope, got %d", commaInjectRec.Code)
+	}
+
+	// Expired/invalid session cookie or invalid bearer token must return 401 on POST /links (never fall back to anonymous default workspace)
+	badCookieLinkReq := httptest.NewRequest(http.MethodPost, "/api/v1/links", bytes.NewReader(linkBody))
+	badCookieLinkReq.Header.Set("Content-Type", "application/json")
+	badCookieLinkReq.AddCookie(&http.Cookie{Name: middleware.SessionCookieName, Value: "expired-or-bogus-session-token"})
+	badCookieLinkRec := httptest.NewRecorder()
+	router.ServeHTTP(badCookieLinkRec, badCookieLinkReq)
+	if badCookieLinkRec.Code != http.StatusUnauthorized {
+		t.Errorf("expected 401 Unauthorized for invalid session cookie on POST /links, got %d", badCookieLinkRec.Code)
+	}
+
+	badBearerLinkReq := httptest.NewRequest(http.MethodPost, "/api/v1/links", bytes.NewReader(linkBody))
+	badBearerLinkReq.Header.Set("Content-Type", "application/json")
+	badBearerLinkReq.Header.Set("Authorization", "Bearer rly_live_revoked_or_invalid_token")
+	badBearerLinkRec := httptest.NewRecorder()
+	router.ServeHTTP(badBearerLinkRec, badBearerLinkReq)
+	if badBearerLinkRec.Code != http.StatusUnauthorized {
+		t.Errorf("expected 401 Unauthorized for invalid bearer token on POST /links, got %d", badBearerLinkRec.Code)
+	}
+
+	// Duplicate email registration must return generic message without leaking SQLite UNIQUE constraint text
+	dupRegBody, _ := json.Marshal(services.RegisterRequest{Email: "alice-iso@example.com", Password: "strongpassword123", Name: "Alice Dup"})
+	dupRegReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/register", bytes.NewReader(dupRegBody))
+	dupRegReq.Header.Set("Content-Type", "application/json")
+	dupRegRec := httptest.NewRecorder()
+	router.ServeHTTP(dupRegRec, dupRegReq)
+	if dupRegRec.Code != http.StatusBadRequest {
+		t.Errorf("expected 400 Bad Request for duplicate registration, got %d", dupRegRec.Code)
+	}
+	if strings.Contains(dupRegRec.Body.String(), "UNIQUE") || strings.Contains(dupRegRec.Body.String(), "users.email") {
+		t.Errorf("duplicate registration response leaked internal constraint details: %s", dupRegRec.Body.String())
+	}
+
 	// Session user's created paste must belong to their isolated workspace (visible in GET /links & deletable)
 	pasteBody, _ := json.Marshal(services.CreatePasteRequest{Content: "alice private paste", Slug: "alice-paste-iso"})
 	alicePasteReq := httptest.NewRequest(http.MethodPost, "/api/v1/pastes", bytes.NewReader(pasteBody))
@@ -1213,6 +1266,28 @@ func TestRateLimiterIgnoresUntrustedXForwardedFor(t *testing.T) {
 		}
 		if i == 2 && rec.Code != http.StatusTooManyRequests {
 			t.Fatalf("expected 429 Too Many Requests when spoofing leftmost XFF prefix via trusted proxy, got %d", rec.Code)
+		}
+	}
+
+	// Multi-line X-Forwarded-For headers from a trusted proxy must evaluate all field lines
+	multiLimiter := security.NewRateLimiter(2, 1*time.Minute)
+	multiHandler := security.PreservePeerIP(multiLimiter.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})))
+
+	for i, spoofedLine := range []string{"4.4.4.4", "5.5.5.5", "6.6.6.6"} {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", nil)
+		req.RemoteAddr = "10.0.0.1:44322"
+		req.Header.Add("X-Forwarded-For", spoofedLine)
+		req.Header.Add("X-Forwarded-For", "198.51.100.77")
+		rec := httptest.NewRecorder()
+		multiHandler.ServeHTTP(rec, req)
+
+		if i < 2 && rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK for multi-XFF request %d, got %d", i+1, rec.Code)
+		}
+		if i == 2 && rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("expected 429 Too Many Requests across multi-line X-Forwarded-For headers, got %d", rec.Code)
 		}
 	}
 }
