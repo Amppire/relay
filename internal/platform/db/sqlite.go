@@ -186,7 +186,7 @@ func (r *SQLiteRepository) CreateUser(ctx context.Context, user *domain.User, pa
 
 	// Provision an isolated workspace for the new user
 	wsID := uuid.New()
-	wsSlug := fmt.Sprintf("user-%s", user.ID.String()[:8])
+	wsSlug := fmt.Sprintf("user-%s", user.ID.String())
 	wsName := fmt.Sprintf("%s's Workspace", user.Name)
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO workspaces (id, name, slug, created_at, updated_at)
