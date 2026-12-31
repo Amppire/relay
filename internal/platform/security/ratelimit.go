@@ -1,14 +1,51 @@
 package security
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
 )
+
+type peerIPContextKey struct{}
+
+// PreservePeerIP captures the raw socket peer address before proxy middleware (e.g. chi RealIP) mutates RemoteAddr.
+func PreservePeerIP(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx := context.WithValue(r.Context(), peerIPContextKey{}, r.RemoteAddr)
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+func parseTrustedProxies(raw string) []*net.IPNet {
+	var nets []*net.IPNet
+	for _, entry := range strings.Split(raw, ",") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		if strings.Contains(entry, "/") {
+			if _, ipNet, err := net.ParseCIDR(entry); err == nil {
+				nets = append(nets, ipNet)
+			}
+			continue
+		}
+		if ip := net.ParseIP(entry); ip != nil {
+			bits := 128
+			if ip4 := ip.To4(); ip4 != nil {
+				ip = ip4
+				bits = 32
+			}
+			nets = append(nets, &net.IPNet{IP: ip, Mask: net.CIDRMask(bits, bits)})
+		}
+	}
+	return nets
+}
 
 type clientRecord struct {
 	lastSeen time.Time
@@ -17,22 +54,25 @@ type clientRecord struct {
 
 // RateLimiter implements a thread-safe token bucket rate limiter per client IP.
 type RateLimiter struct {
-	mu         sync.Mutex
-	clients    map[string]*clientRecord
-	rate       float64       // tokens added per second
-	capacity   float64       // max tokens
-	window     time.Duration // window size
-	cleanupTTL time.Duration
+	mu             sync.Mutex
+	clients        map[string]*clientRecord
+	rate           float64       // tokens added per second
+	capacity       float64       // max tokens
+	window         time.Duration // window size
+	cleanupTTL     time.Duration
+	trustedProxies []*net.IPNet
 }
 
 // NewRateLimiter creates a rate limiter allowing `maxRequests` per `window`.
+// Forwarding headers are honored only when the socket peer matches RELAY_TRUSTED_PROXIES.
 func NewRateLimiter(maxRequests int, window time.Duration) *RateLimiter {
 	rl := &RateLimiter{
-		clients:    make(map[string]*clientRecord),
-		rate:       float64(maxRequests) / window.Seconds(),
-		capacity:   float64(maxRequests),
-		window:     window,
-		cleanupTTL: window * 2,
+		clients:        make(map[string]*clientRecord),
+		rate:           float64(maxRequests) / window.Seconds(),
+		capacity:       float64(maxRequests),
+		window:         window,
+		cleanupTTL:     window * 2,
+		trustedProxies: parseTrustedProxies(os.Getenv("RELAY_TRUSTED_PROXIES")),
 	}
 
 	// Periodic cleanup of stale client records
@@ -93,7 +133,7 @@ func (rl *RateLimiter) allow(ip string) (bool, time.Duration) {
 // Middleware returns an HTTP middleware enforcing rate limits on the wrapped endpoint
 func (rl *RateLimiter) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ip := extractClientIP(r)
+		ip := rl.extractClientIP(r)
 		allowed, retryAfter := rl.allow(ip)
 		if !allowed {
 			w.Header().Set("Content-Type", "application/json")
@@ -108,20 +148,42 @@ func (rl *RateLimiter) Middleware(next http.Handler) http.Handler {
 	})
 }
 
-func extractClientIP(r *http.Request) string {
-	// Respect X-Forwarded-For if behind a reverse proxy
-	xff := r.Header.Get("X-Forwarded-For")
-	if xff != "" {
-		parts := strings.Split(xff, ",")
-		clientIP := strings.TrimSpace(parts[0])
-		if clientIP != "" {
-			return clientIP
+func (rl *RateLimiter) isTrustedProxy(peerIP string) bool {
+	if len(rl.trustedProxies) == 0 {
+		return false
+	}
+	ip := net.ParseIP(peerIP)
+	if ip == nil {
+		return false
+	}
+	for _, block := range rl.trustedProxies {
+		if block.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func (rl *RateLimiter) extractClientIP(r *http.Request) string {
+	rawPeer := r.RemoteAddr
+	if preserved, ok := r.Context().Value(peerIPContextKey{}).(string); ok && preserved != "" {
+		rawPeer = preserved
+	}
+
+	peerIP := rawPeer
+	if ip, _, err := net.SplitHostPort(rawPeer); err == nil {
+		peerIP = ip
+	}
+
+	if rl.isTrustedProxy(peerIP) {
+		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+			parts := strings.Split(xff, ",")
+			clientIP := strings.TrimSpace(parts[0])
+			if net.ParseIP(clientIP) != nil {
+				return clientIP
+			}
 		}
 	}
 
-	ip, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err == nil {
-		return ip
-	}
-	return r.RemoteAddr
+	return peerIP
 }

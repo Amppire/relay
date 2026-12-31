@@ -27,10 +27,6 @@ func CORSMiddleware(next http.Handler) http.Handler {
 		if err != nil || u.Host == "" {
 			return false
 		}
-		hostname := strings.ToLower(u.Hostname())
-		if hostname == "localhost" || hostname == "127.0.0.1" || hostname == "::1" {
-			return true
-		}
 		// Configured explicit origins
 		for _, o := range configuredOrigins {
 			if strings.EqualFold(origin, o) {
