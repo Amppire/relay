@@ -77,6 +77,8 @@ func RunServer(cfg Config) error {
 	)
 
 	r := chi.NewRouter()
+	r.Use(security.PreservePeerIP)
+	r.Use(telemetry.DefaultMetrics.Middleware)
 	r.Use(chiMiddleware.RequestID)
 	r.Use(chiMiddleware.RealIP)
 	r.Use(chiMiddleware.Recoverer)
@@ -104,9 +106,9 @@ func RunServer(cfg Config) error {
 		r.Get("/auth/me", apiHandler.Me)
 
 		// Link creation & management
-		r.Get("/links", apiHandler.ListLinks)
+		r.With(authMw.RequireScope("link:read")).Get("/links", apiHandler.ListLinks)
 		r.Post("/links", apiHandler.CreateLink)
-		r.Delete("/links/{id}", apiHandler.DeleteLink)
+		r.With(authMw.RequireScope("link:write")).Delete("/links/{id}", apiHandler.DeleteLink)
 
 		// Paste creation
 		r.Post("/pastes", apiHandler.CreatePaste)
@@ -126,7 +128,7 @@ func RunServer(cfg Config) error {
 		r.With(authMw.RequireScope("webhook:write")).Post("/webhooks", apiHandler.CreateWebhook)
 
 		// API Keys management
-		r.Post("/api-keys", apiHandler.CreateAPIKey)
+		r.With(authMw.RequireScope("api_key:write")).Post("/api-keys", apiHandler.CreateAPIKey)
 
 		// Audit logs
 		r.With(authMw.RequireScope("audit:read")).Get("/audit", apiHandler.ListAuditLogs)

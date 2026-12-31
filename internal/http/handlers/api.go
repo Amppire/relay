@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"mime"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -16,7 +17,32 @@ import (
 	"github.com/relay/relay/internal/core/domain"
 	"github.com/relay/relay/internal/core/services"
 	"github.com/relay/relay/internal/http/middleware"
+	"github.com/relay/relay/internal/platform/security"
 )
+
+func principalIdentity(r *http.Request) (uuid.UUID, *uuid.UUID) {
+	if sess := middleware.GetSessionFromContext(r.Context()); sess != nil {
+		uid := sess.UserID
+		return sess.WorkspaceID, &uid
+	}
+	if apiKey := middleware.GetAPIKeyFromContext(r.Context()); apiKey != nil {
+		kid := apiKey.ID
+		return apiKey.WorkspaceID, &kid
+	}
+	return uuid.Nil, nil
+}
+
+func isJSONContentType(r *http.Request) bool {
+	ct := r.Header.Get("Content-Type")
+	if ct == "" {
+		return false
+	}
+	mediaType, _, err := mime.ParseMediaType(ct)
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(mediaType, "application/json")
+}
 
 type APIHandler struct {
 	linkService       *services.LinkService
@@ -65,8 +91,18 @@ func (h *APIHandler) CreateLink(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if wsID, _ := principalIdentity(r); wsID != uuid.Nil {
+		req.WorkspaceID = wsID
+	}
+
 	resp, err := h.linkService.CreateRedirect(r.Context(), req)
 	if err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		if errors.Is(err, security.ErrSSRFBlocked) || errors.Is(err, security.ErrInvalidDestinationURL) {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+			return
+		}
 		if errors.Is(err, domain.ErrAlreadyExists) {
 			w.WriteHeader(http.StatusConflict)
 			_ = json.NewEncoder(w).Encode(map[string]string{"error": "slug already in use"})
@@ -278,19 +314,26 @@ func (h *APIHandler) GetPasteHandler(w http.ResponseWriter, r *http.Request) {
 
 // POST /api/v1/api-keys
 func (h *APIHandler) CreateAPIKey(w http.ResponseWriter, r *http.Request) {
+	wsID, actorID := principalIdentity(r)
+	if wsID == uuid.Nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "unauthorized"})
+		return
+	}
+
 	var req services.CreateAPIKeyRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, `{"error":"invalid json body"}`, http.StatusBadRequest)
 		return
 	}
 
-	var actorID *uuid.UUID
-	if apiKey := middleware.GetAPIKeyFromContext(r.Context()); apiKey != nil {
-		actorID = &apiKey.ID
-	}
+	// Always derive workspace from the authenticated principal
+	req.WorkspaceID = wsID
 
 	resp, err := h.authService.GenerateAPIKey(r.Context(), req, actorID)
 	if err != nil {
+		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusInternalServerError)
 		_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
 		return
@@ -309,9 +352,9 @@ func (h *APIHandler) CreatePolicy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var actorID *uuid.UUID
-	if apiKey := middleware.GetAPIKeyFromContext(r.Context()); apiKey != nil {
-		actorID = &apiKey.ID
+	wsID, actorID := principalIdentity(r)
+	if wsID != uuid.Nil {
+		req.WorkspaceID = &wsID
 	}
 
 	policy, err := h.policyService.CreatePolicy(r.Context(), req, actorID)
@@ -328,7 +371,8 @@ func (h *APIHandler) CreatePolicy(w http.ResponseWriter, r *http.Request) {
 
 // GET /api/v1/policies
 func (h *APIHandler) ListPolicies(w http.ResponseWriter, r *http.Request) {
-	policies, err := h.policyService.ListPolicies(r.Context(), uuid.Nil)
+	wsID, _ := principalIdentity(r)
+	policies, err := h.policyService.ListPolicies(r.Context(), wsID)
 	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
 		_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
@@ -482,8 +526,18 @@ func (h *APIHandler) CreateWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if wsID, _ := principalIdentity(r); wsID != uuid.Nil {
+		req.WorkspaceID = &wsID
+	}
+
 	wh, err := h.webhookDispatcher.RegisterWebhook(r.Context(), req)
 	if err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		if errors.Is(err, security.ErrSSRFBlocked) || errors.Is(err, security.ErrInvalidDestinationURL) {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+			return
+		}
 		w.WriteHeader(http.StatusInternalServerError)
 		_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
 		return
@@ -496,7 +550,8 @@ func (h *APIHandler) CreateWebhook(w http.ResponseWriter, r *http.Request) {
 
 // GET /api/v1/audit
 func (h *APIHandler) ListAuditLogs(w http.ResponseWriter, r *http.Request) {
-	events, err := h.auditService.ListEvents(r.Context(), uuid.Nil, 50)
+	wsID, _ := principalIdentity(r)
+	events, err := h.auditService.ListEvents(r.Context(), wsID, 50)
 	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
 		_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
@@ -562,6 +617,13 @@ func (h *APIHandler) HealthReady(w http.ResponseWriter, r *http.Request) {
 
 // POST /api/v1/auth/register
 func (h *APIHandler) Register(w http.ResponseWriter, r *http.Request) {
+	if !isJSONContentType(r) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnsupportedMediaType)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "content-type must be application/json"})
+		return
+	}
+
 	var req services.RegisterRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, `{"error":"invalid json body"}`, http.StatusBadRequest)
@@ -592,6 +654,13 @@ func (h *APIHandler) Register(w http.ResponseWriter, r *http.Request) {
 
 // POST /api/v1/auth/login
 func (h *APIHandler) Login(w http.ResponseWriter, r *http.Request) {
+	if !isJSONContentType(r) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnsupportedMediaType)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "content-type must be application/json"})
+		return
+	}
+
 	var req services.LoginRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, `{"error":"invalid json body"}`, http.StatusBadRequest)
@@ -624,7 +693,12 @@ func (h *APIHandler) Login(w http.ResponseWriter, r *http.Request) {
 func (h *APIHandler) Logout(w http.ResponseWriter, r *http.Request) {
 	sess := middleware.GetSessionFromContext(r.Context())
 	if sess != nil {
-		_ = h.sessionService.Logout(r.Context(), sess.ID)
+		if err := h.sessionService.Logout(r.Context(), sess.ID); err != nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusInternalServerError)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "failed to revoke session"})
+			return
+		}
 	}
 
 	middleware.ClearSessionCookie(w, r)
@@ -654,11 +728,12 @@ func (h *APIHandler) Me(w http.ResponseWriter, r *http.Request) {
 
 // GET /api/v1/links
 func (h *APIHandler) ListLinks(w http.ResponseWriter, r *http.Request) {
-	var wsID uuid.UUID
-	if sess := middleware.GetSessionFromContext(r.Context()); sess != nil {
-		wsID = sess.WorkspaceID
-	} else if apiKey := middleware.GetAPIKeyFromContext(r.Context()); apiKey != nil {
-		wsID = apiKey.WorkspaceID
+	wsID, _ := principalIdentity(r)
+	if wsID == uuid.Nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "unauthorized"})
+		return
 	}
 
 	links, err := h.linkService.ListLinks(r.Context(), wsID)
@@ -679,6 +754,14 @@ func (h *APIHandler) ListLinks(w http.ResponseWriter, r *http.Request) {
 
 // DELETE /api/v1/links/{id}
 func (h *APIHandler) DeleteLink(w http.ResponseWriter, r *http.Request) {
+	wsID, _ := principalIdentity(r)
+	if wsID == uuid.Nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "unauthorized"})
+		return
+	}
+
 	idStr := chi.URLParam(r, "id")
 	id, err := uuid.Parse(idStr)
 	if err != nil {
@@ -686,8 +769,13 @@ func (h *APIHandler) DeleteLink(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := h.linkService.DeleteLink(r.Context(), id); err != nil {
+	if err := h.linkService.DeleteLink(r.Context(), wsID, id); err != nil {
 		w.Header().Set("Content-Type", "application/json")
+		if errors.Is(err, domain.ErrNotFound) {
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "link not found"})
+			return
+		}
 		w.WriteHeader(http.StatusInternalServerError)
 		_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
 		return

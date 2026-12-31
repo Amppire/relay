@@ -60,6 +60,8 @@ func setupTestRouter(t *testing.T, dbPath string) (http.Handler, *db.SQLiteRepos
 	)
 
 	r := chi.NewRouter()
+	r.Use(security.PreservePeerIP)
+	r.Use(telemetry.DefaultMetrics.Middleware)
 	r.Use(security.CORSMiddleware)
 	r.Use(security.SecurityHeadersMiddleware)
 	r.Use(sessionMw.LoadSession)
@@ -76,9 +78,9 @@ func setupTestRouter(t *testing.T, dbPath string) (http.Handler, *db.SQLiteRepos
 		r.Get("/auth/me", apiHandler.Me)
 
 		// Link creation & management
-		r.Get("/links", apiHandler.ListLinks)
+		r.With(authMw.RequireScope("link:read")).Get("/links", apiHandler.ListLinks)
 		r.Post("/links", apiHandler.CreateLink)
-		r.Delete("/links/{id}", apiHandler.DeleteLink)
+		r.With(authMw.RequireScope("link:write")).Delete("/links/{id}", apiHandler.DeleteLink)
 
 		r.Post("/pastes", apiHandler.CreatePaste)
 		r.Post("/secrets", apiHandler.CreateSecret)
@@ -89,7 +91,7 @@ func setupTestRouter(t *testing.T, dbPath string) (http.Handler, *db.SQLiteRepos
 		r.With(authMw.RequireScope("policy:write")).Post("/policies", apiHandler.CreatePolicy)
 		r.With(authMw.RequireScope("policy:read")).Get("/policies", apiHandler.ListPolicies)
 		r.With(authMw.RequireScope("webhook:write")).Post("/webhooks", apiHandler.CreateWebhook)
-		r.Post("/api-keys", apiHandler.CreateAPIKey)
+		r.With(authMw.RequireScope("api_key:write")).Post("/api-keys", apiHandler.CreateAPIKey)
 		r.With(authMw.RequireScope("audit:read")).Get("/audit", apiHandler.ListAuditLogs)
 	})
 	r.Get("/f/{slug}", apiHandler.DownloadFile)
@@ -104,6 +106,31 @@ func setupTestRouter(t *testing.T, dbPath string) (http.Handler, *db.SQLiteRepos
 	}
 
 	return r, repo, cleanup
+}
+
+func registerTestUser(t *testing.T, router http.Handler, email, password, name string) (*http.Cookie, string) {
+	t.Helper()
+	regBody, _ := json.Marshal(services.RegisterRequest{
+		Email:    email,
+		Password: password,
+		Name:     name,
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/register", bytes.NewReader(regBody))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("failed to register test user %s: status %d: %s", email, rec.Code, rec.Body.String())
+	}
+
+	var resp map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &resp)
+	csrfToken, _ := resp["csrf_token"].(string)
+
+	cookieHeader := rec.Header().Get("Set-Cookie")
+	cookieParts := strings.Split(cookieHeader, ";")
+	val := strings.TrimPrefix(cookieParts[0], "relay_session=")
+	return &http.Cookie{Name: "relay_session", Value: val}, csrfToken
 }
 
 func TestZeroKnowledgeSecretBurnAfterRead(t *testing.T) {
@@ -275,14 +302,22 @@ func TestAPIKeysAndAuditLogs(t *testing.T) {
 	router, _, cleanup := setupTestRouter(t, "test_auth_audit.db")
 	defer cleanup()
 
+	sessionCookie, csrfToken := registerTestUser(t, router, "auditor@example.com", "strongpassword123", "Auditor")
+
 	keyReq := services.CreateAPIKeyRequest{
 		Name:   "auditor-key",
 		Scopes: []string{"audit:read"},
 	}
 	keyBody, _ := json.Marshal(keyReq)
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/api-keys", bytes.NewReader(keyBody))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-CSRF-Token", csrfToken)
+	req.AddCookie(sessionCookie)
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 Created for API key, got %d: %s", rec.Code, rec.Body.String())
+	}
 
 	var keyResp services.CreateAPIKeyResponse
 	_ = json.Unmarshal(rec.Body.Bytes(), &keyResp)
@@ -327,6 +362,8 @@ func TestStructuredPolicyEnforcement(t *testing.T) {
 	router, _, cleanup := setupTestRouter(t, "test_policies.db")
 	defer cleanup()
 
+	sessionCookie, csrfToken := registerTestUser(t, router, "policyadmin@example.com", "strongpassword123", "Policy Admin")
+
 	// 1. Create API key with policy:write and link:create scopes
 	keyReq := services.CreateAPIKeyRequest{
 		Name:   "admin-key",
@@ -334,8 +371,14 @@ func TestStructuredPolicyEnforcement(t *testing.T) {
 	}
 	keyBody, _ := json.Marshal(keyReq)
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/api-keys", bytes.NewReader(keyBody))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-CSRF-Token", csrfToken)
+	req.AddCookie(sessionCookie)
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 Created for API key, got %d: %s", rec.Code, rec.Body.String())
+	}
 
 	var keyResp services.CreateAPIKeyResponse
 	_ = json.Unmarshal(rec.Body.Bytes(), &keyResp)
@@ -486,11 +529,27 @@ func TestAsymmetricRequestPortal(t *testing.T) {
 }
 
 
+func parseMetricValue(t *testing.T, body, name string) uint64 {
+	t.Helper()
+	for _, line := range strings.Split(body, "\n") {
+		if strings.HasPrefix(line, name+" ") {
+			var v uint64
+			_, err := fmt.Sscanf(strings.TrimPrefix(line, name+" "), "%d", &v)
+			if err != nil {
+				t.Fatalf("failed to parse metric %s from line %q: %v", name, line, err)
+			}
+			return v
+		}
+	}
+	t.Fatalf("metric %s not found in output", name)
+	return 0
+}
+
 func TestPrometheusMetricsAndSSRFProtection(t *testing.T) {
 	router, _, cleanup := setupTestRouter(t, "test_v10.db")
 	defer cleanup()
 
-	// 1. Check Prometheus /metrics endpoint
+	// 1. Baseline Prometheus /metrics endpoint
 	mReq := httptest.NewRequest(http.MethodGet, "/metrics", nil)
 	mRec := httptest.NewRecorder()
 	router.ServeHTTP(mRec, mReq)
@@ -499,12 +558,71 @@ func TestPrometheusMetricsAndSSRFProtection(t *testing.T) {
 		t.Fatalf("expected 200 OK for /metrics, got %d", mRec.Code)
 	}
 
-	metricsBody := mRec.Body.String()
-	if !strings.Contains(metricsBody, "relay_http_requests_total") {
-		t.Errorf("expected metrics to include relay_http_requests_total")
+	beforeBody := mRec.Body.String()
+	beforeHTTP := parseMetricValue(t, beforeBody, "relay_http_requests_total")
+	beforeRedirects := parseMetricValue(t, beforeBody, "relay_redirects_total")
+	beforePastes := parseMetricValue(t, beforeBody, "relay_pastes_created_total")
+	beforeBurns := parseMetricValue(t, beforeBody, "relay_secret_burns_total")
+
+	// Trigger operations that should increment counters
+	linkBody, _ := json.Marshal(services.CreateLinkRequest{DestinationURL: "https://example.com", Slug: "metric-link"})
+	lRec := httptest.NewRecorder()
+	router.ServeHTTP(lRec, httptest.NewRequest(http.MethodPost, "/api/v1/links", bytes.NewReader(linkBody)))
+	if lRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 Created for link, got %d", lRec.Code)
+	}
+	rReq := httptest.NewRequest(http.MethodGet, "/metric-link", nil)
+	rReq.Host = "localhost"
+	rRec := httptest.NewRecorder()
+	router.ServeHTTP(rRec, rReq)
+	if rRec.Code != http.StatusFound {
+		t.Fatalf("expected 302 Found for redirect, got %d", rRec.Code)
 	}
 
-	// 2. SSRF Protection: Attempt to create link targeting internal IP (127.0.0.1 or 169.254.169.254)
+	pasteBody, _ := json.Marshal(services.CreatePasteRequest{Content: "hello metrics", Slug: "metric-paste"})
+	pRec := httptest.NewRecorder()
+	router.ServeHTTP(pRec, httptest.NewRequest(http.MethodPost, "/api/v1/pastes", bytes.NewReader(pasteBody)))
+	if pRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 Created for paste, got %d", pRec.Code)
+	}
+
+	aad := crypto.BuildAAD("", "secret", crypto.CurrentCipherVersion)
+	ct, nonce, _, _ := crypto.EncryptPayload([]byte("burn-me"), aad)
+	secBody, _ := json.Marshal(services.CreateSecretRequest{
+		Ciphertext:       base64.StdEncoding.EncodeToString(ct),
+		Nonce:            base64.StdEncoding.EncodeToString(nonce),
+		DestroyAfterRead: true,
+		Slug:             "metric-burn",
+	})
+	sRec := httptest.NewRecorder()
+	router.ServeHTTP(sRec, httptest.NewRequest(http.MethodPost, "/api/v1/secrets", bytes.NewReader(secBody)))
+	if sRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 Created for secret, got %d", sRec.Code)
+	}
+	bRec := httptest.NewRecorder()
+	router.ServeHTTP(bRec, httptest.NewRequest(http.MethodGet, "/api/v1/secrets/metric-burn", nil))
+	if bRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK for secret burn, got %d", bRec.Code)
+	}
+
+	mRec2 := httptest.NewRecorder()
+	router.ServeHTTP(mRec2, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	afterBody := mRec2.Body.String()
+
+	if parseMetricValue(t, afterBody, "relay_http_requests_total") <= beforeHTTP {
+		t.Errorf("expected relay_http_requests_total to increment")
+	}
+	if parseMetricValue(t, afterBody, "relay_redirects_total") != beforeRedirects+1 {
+		t.Errorf("expected relay_redirects_total to increment by 1")
+	}
+	if parseMetricValue(t, afterBody, "relay_pastes_created_total") != beforePastes+1 {
+		t.Errorf("expected relay_pastes_created_total to increment by 1")
+	}
+	if parseMetricValue(t, afterBody, "relay_secret_burns_total") != beforeBurns+1 {
+		t.Errorf("expected relay_secret_burns_total to increment by 1")
+	}
+
+	// 2. SSRF Protection: Attempt to create link targeting cloud metadata IP -> must return 400 Bad Request
 	ssrfReqBody, _ := json.Marshal(services.CreateLinkRequest{
 		DestinationURL: "http://169.254.169.254/latest/meta-data/",
 		Slug:           "evil-metadata",
@@ -513,8 +631,8 @@ func TestPrometheusMetricsAndSSRFProtection(t *testing.T) {
 	ssrfRec := httptest.NewRecorder()
 	router.ServeHTTP(ssrfRec, ssrfReq)
 
-	if ssrfRec.Code != http.StatusInternalServerError && ssrfRec.Code != http.StatusBadRequest {
-		t.Errorf("expected rejection for cloud metadata SSRF, got %d", ssrfRec.Code)
+	if ssrfRec.Code != http.StatusBadRequest {
+		t.Errorf("expected 400 Bad Request for cloud metadata SSRF, got %d", ssrfRec.Code)
 	}
 
 	// Verify CSP Header on response
@@ -524,10 +642,11 @@ func TestPrometheusMetricsAndSSRFProtection(t *testing.T) {
 }
 
 func TestWebInterfaceSecurityAndCSRF(t *testing.T) {
+	t.Setenv("RELAY_ALLOWED_ORIGINS", "http://localhost:3000")
 	router, _, cleanup := setupTestRouter(t, "test_web_auth.db")
 	defer cleanup()
 
-	// 1. CORS Preflight Check for external UI (e.g. localhost:3000)
+	// 1. CORS Preflight Check for configured external UI (localhost:3000)
 	corsReq := httptest.NewRequest(http.MethodOptions, "/api/v1/auth/login", nil)
 	corsReq.Header.Set("Origin", "http://localhost:3000")
 	corsReq.Header.Set("Access-Control-Request-Method", "POST")
@@ -542,6 +661,15 @@ func TestWebInterfaceSecurityAndCSRF(t *testing.T) {
 	}
 	if corsRec.Header().Get("Access-Control-Allow-Credentials") != "true" {
 		t.Errorf("expected Access-Control-Allow-Credentials to be true")
+	}
+
+	// Unconfigured local port must NOT receive credentialed CORS headers
+	unconfiguredCorsReq := httptest.NewRequest(http.MethodOptions, "/api/v1/auth/login", nil)
+	unconfiguredCorsReq.Header.Set("Origin", "http://localhost:43210")
+	unconfiguredCorsRec := httptest.NewRecorder()
+	router.ServeHTTP(unconfiguredCorsRec, unconfiguredCorsReq)
+	if unconfiguredCorsRec.Header().Get("Access-Control-Allow-Origin") != "" {
+		t.Errorf("expected no Access-Control-Allow-Origin for unconfigured localhost port, got %q", unconfiguredCorsRec.Header().Get("Access-Control-Allow-Origin"))
 	}
 
 	// 2. User Registration
@@ -695,7 +823,7 @@ func TestWebInterfaceSecurityAndCSRF(t *testing.T) {
 		t.Fatalf("expected 204 No Content for link delete, got %d: %s", delRec.Code, delRec.Body.String())
 	}
 
-	// Verify link was removed
+	// Verify link was removed from listing AND redirect cache was invalidated
 	listRec2 := httptest.NewRecorder()
 	router.ServeHTTP(listRec2, listReq)
 	var linksAfter []domain.LinkItem
@@ -704,6 +832,23 @@ func TestWebInterfaceSecurityAndCSRF(t *testing.T) {
 		if l.LinkID == createdLink.LinkID {
 			t.Errorf("link %s should have been deleted", createdLink.LinkID)
 		}
+	}
+
+	resolveDeletedReq := httptest.NewRequest(http.MethodGet, "/dash-web", nil)
+	resolveDeletedReq.Host = "localhost"
+	resolveDeletedRec := httptest.NewRecorder()
+	router.ServeHTTP(resolveDeletedRec, resolveDeletedReq)
+	if resolveDeletedRec.Code != http.StatusNotFound {
+		t.Errorf("expected 404 Not Found when resolving deleted link (cache invalidation), got %d", resolveDeletedRec.Code)
+	}
+
+	// Reject cross-site text/plain form POST to /auth/login (Login CSRF mitigation)
+	textPlainLoginReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", bytes.NewReader(goodLoginBody))
+	textPlainLoginReq.Header.Set("Content-Type", "text/plain")
+	textPlainLoginRec := httptest.NewRecorder()
+	router.ServeHTTP(textPlainLoginRec, textPlainLoginReq)
+	if textPlainLoginRec.Code != http.StatusUnsupportedMediaType {
+		t.Errorf("expected 415 Unsupported Media Type for text/plain login POST, got %d", textPlainLoginRec.Code)
 	}
 
 	// 7. Session Logout
@@ -823,16 +968,26 @@ func TestPasswordLengthLimitsAndTimingSafety(t *testing.T) {
 	whRec := httptest.NewRecorder()
 	router.ServeHTTP(whRec, whReq)
 
-	// Since unauthenticated without session or api key, returns 401 or if authenticated returns error
-	// Let's test with API Key
+	// Since unauthenticated without session or api key, returns 401
+	if whRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 Unauthorized for unauthenticated webhook request, got %d", whRec.Code)
+	}
+
+	// Register a user and mint an API key to test authenticated webhook SSRF rejection -> must return 400 Bad Request
+	sessionCookie, csrfToken := registerTestUser(t, router, "whadmin@example.com", "strongpassword123", "Webhook Admin")
 	keyReqBody, _ := json.Marshal(services.CreateAPIKeyRequest{
 		Name:   "Admin Key",
 		Scopes: []string{"*"},
 	})
 	keyReq := httptest.NewRequest(http.MethodPost, "/api/v1/api-keys", bytes.NewReader(keyReqBody))
 	keyReq.Header.Set("Content-Type", "application/json")
+	keyReq.Header.Set("X-CSRF-Token", csrfToken)
+	keyReq.AddCookie(sessionCookie)
 	keyRec := httptest.NewRecorder()
 	router.ServeHTTP(keyRec, keyReq)
+	if keyRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 Created for API key, got %d: %s", keyRec.Code, keyRec.Body.String())
+	}
 
 	var keyResp services.CreateAPIKeyResponse
 	_ = json.Unmarshal(keyRec.Body.Bytes(), &keyResp)
@@ -843,7 +998,121 @@ func TestPasswordLengthLimitsAndTimingSafety(t *testing.T) {
 	whAuthRec := httptest.NewRecorder()
 	router.ServeHTTP(whAuthRec, whAuthReq)
 
-	if whAuthRec.Code != http.StatusBadRequest && whAuthRec.Code != http.StatusInternalServerError {
-		t.Fatalf("expected SSRF rejection for metadata webhook URL, got %d", whAuthRec.Code)
+	if whAuthRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 Bad Request for metadata webhook URL, got %d", whAuthRec.Code)
+	}
+}
+
+func TestLinkAndAPIKeyAuthorizationAndWorkspaceIsolation(t *testing.T) {
+	router, _, cleanup := setupTestRouter(t, "test_authz_isolation.db")
+	defer cleanup()
+
+	// 1. Anonymous callers cannot list links, delete links, or mint API keys
+	anonListRec := httptest.NewRecorder()
+	router.ServeHTTP(anonListRec, httptest.NewRequest(http.MethodGet, "/api/v1/links", nil))
+	if anonListRec.Code != http.StatusUnauthorized {
+		t.Errorf("expected 401 for anonymous GET /links, got %d", anonListRec.Code)
+	}
+
+	anonKeyBody, _ := json.Marshal(services.CreateAPIKeyRequest{Name: "evil", Scopes: []string{"*"}})
+	anonKeyRec := httptest.NewRecorder()
+	router.ServeHTTP(anonKeyRec, httptest.NewRequest(http.MethodPost, "/api/v1/api-keys", bytes.NewReader(anonKeyBody)))
+	if anonKeyRec.Code != http.StatusUnauthorized {
+		t.Errorf("expected 401 for anonymous POST /api-keys, got %d", anonKeyRec.Code)
+	}
+
+	// 2. Register Alice and create a link in Alice's isolated workspace
+	aliceCookie, aliceCSRF := registerTestUser(t, router, "alice-iso@example.com", "strongpassword123", "Alice")
+	linkBody, _ := json.Marshal(services.CreateLinkRequest{DestinationURL: "https://example.com/alice", Slug: "alice-only"})
+	createReq := httptest.NewRequest(http.MethodPost, "/api/v1/links", bytes.NewReader(linkBody))
+	createReq.Header.Set("Content-Type", "application/json")
+	createReq.Header.Set("X-CSRF-Token", aliceCSRF)
+	createReq.AddCookie(aliceCookie)
+	createRec := httptest.NewRecorder()
+	router.ServeHTTP(createRec, createReq)
+	if createRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 Created for Alice's link, got %d", createRec.Code)
+	}
+	var aliceLink services.CreateLinkResponse
+	_ = json.Unmarshal(createRec.Body.Bytes(), &aliceLink)
+
+	// Anonymous delete must return 401
+	anonDelRec := httptest.NewRecorder()
+	router.ServeHTTP(anonDelRec, httptest.NewRequest(http.MethodDelete, "/api/v1/links/"+aliceLink.LinkID.String(), nil))
+	if anonDelRec.Code != http.StatusUnauthorized {
+		t.Errorf("expected 401 for anonymous DELETE /links/{id}, got %d", anonDelRec.Code)
+	}
+
+	// 3. Read-only API key in Alice's workspace can list links, but cannot delete or mint keys
+	roKeyBody, _ := json.Marshal(services.CreateAPIKeyRequest{Name: "ro-key", Scopes: []string{"link:read"}})
+	roKeyReq := httptest.NewRequest(http.MethodPost, "/api/v1/api-keys", bytes.NewReader(roKeyBody))
+	roKeyReq.Header.Set("Content-Type", "application/json")
+	roKeyReq.Header.Set("X-CSRF-Token", aliceCSRF)
+	roKeyReq.AddCookie(aliceCookie)
+	roKeyRec := httptest.NewRecorder()
+	router.ServeHTTP(roKeyRec, roKeyReq)
+	var roKeyResp services.CreateAPIKeyResponse
+	_ = json.Unmarshal(roKeyRec.Body.Bytes(), &roKeyResp)
+
+	roDelReq := httptest.NewRequest(http.MethodDelete, "/api/v1/links/"+aliceLink.LinkID.String(), nil)
+	roDelReq.Header.Set("Authorization", "Bearer "+roKeyResp.Token)
+	roDelRec := httptest.NewRecorder()
+	router.ServeHTTP(roDelRec, roDelReq)
+	if roDelRec.Code != http.StatusForbidden {
+		t.Errorf("expected 403 Forbidden for read-only key DELETE /links/{id}, got %d", roDelRec.Code)
+	}
+
+	// 4. Register Bob (gets his own isolated workspace) -> cannot list or delete Alice's link
+	bobCookie, bobCSRF := registerTestUser(t, router, "bob-iso@example.com", "strongpassword123", "Bob")
+
+	bobListReq := httptest.NewRequest(http.MethodGet, "/api/v1/links", nil)
+	bobListReq.AddCookie(bobCookie)
+	bobListRec := httptest.NewRecorder()
+	router.ServeHTTP(bobListRec, bobListReq)
+	var bobLinks []domain.LinkItem
+	_ = json.Unmarshal(bobListRec.Body.Bytes(), &bobLinks)
+	if len(bobLinks) != 0 {
+		t.Errorf("expected Bob's isolated workspace to have 0 links, got %d", len(bobLinks))
+	}
+
+	bobDelReq := httptest.NewRequest(http.MethodDelete, "/api/v1/links/"+aliceLink.LinkID.String(), nil)
+	bobDelReq.Header.Set("X-CSRF-Token", bobCSRF)
+	bobDelReq.AddCookie(bobCookie)
+	bobDelRec := httptest.NewRecorder()
+	router.ServeHTTP(bobDelRec, bobDelReq)
+	if bobDelRec.Code != http.StatusNotFound {
+		t.Errorf("expected 404 Not Found when Bob attempts to delete Alice's link, got %d", bobDelRec.Code)
+	}
+}
+
+func TestRateLimiterIgnoresUntrustedXForwardedFor(t *testing.T) {
+	limiter := security.NewRateLimiter(2, 1*time.Minute)
+	handler := security.PreservePeerIP(limiter.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})))
+
+	for i, spoofed := range []string{"1.1.1.1", "2.2.2.2", "3.3.3.3"} {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", nil)
+		req.RemoteAddr = "198.51.100.42:5555"
+		req.Header.Set("X-Forwarded-For", spoofed)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if i < 2 && rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK for request %d, got %d", i+1, rec.Code)
+		}
+		if i == 2 && rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("expected 429 Too Many Requests despite spoofed X-Forwarded-For, got %d", rec.Code)
+		}
+	}
+}
+
+func TestSSRFValidationContextCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	err := security.ValidateDestinationURL(ctx, "https://example.com")
+	if err == nil {
+		t.Fatalf("expected canceled context error, got nil")
 	}
 }
