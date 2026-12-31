@@ -27,19 +27,26 @@ func NewAuthMiddleware(authService *services.AuthService) *AuthMiddleware {
 func (m *AuthMiddleware) RequireScope(scope string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if user := GetUserFromContext(r.Context()); user != nil {
+			if sess := GetSessionFromContext(r.Context()); sess != nil && GetUserFromContext(r.Context()) != nil {
+				if !domain.RoleHasScope(sess.Role, scope) {
+					w.Header().Set("Content-Type", "application/json")
+					http.Error(w, `{"error":"forbidden: insufficient role permissions"}`, http.StatusForbidden)
+					return
+				}
 				next.ServeHTTP(w, r)
 				return
 			}
 
 			authHeader := r.Header.Get("Authorization")
 			if authHeader == "" {
+				w.Header().Set("Content-Type", "application/json")
 				http.Error(w, `{"error":"missing authorization header"}`, http.StatusUnauthorized)
 				return
 			}
 
 			parts := strings.SplitN(authHeader, " ", 2)
 			if len(parts) != 2 || !strings.EqualFold(parts[0], "bearer") {
+				w.Header().Set("Content-Type", "application/json")
 				http.Error(w, `{"error":"invalid authorization format, expected Bearer <token>"}`, http.StatusUnauthorized)
 				return
 			}
@@ -47,11 +54,13 @@ func (m *AuthMiddleware) RequireScope(scope string) func(http.Handler) http.Hand
 			token := parts[1]
 			apiKey, err := m.authService.Authenticate(r.Context(), token)
 			if err != nil {
+				w.Header().Set("Content-Type", "application/json")
 				http.Error(w, `{"error":"invalid or expired api key"}`, http.StatusUnauthorized)
 				return
 			}
 
 			if !apiKey.HasScope(scope) {
+				w.Header().Set("Content-Type", "application/json")
 				http.Error(w, `{"error":"forbidden: insufficient scope"}`, http.StatusForbidden)
 				return
 			}

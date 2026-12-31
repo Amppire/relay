@@ -25,6 +25,32 @@ const (
 	RoleAuditor Role = "auditor"
 )
 
+// RoleHasScope checks whether a workspace member role permits the requested scope.
+func RoleHasScope(role Role, requiredScope string) bool {
+	switch role {
+	case RoleOwner, RoleAdmin:
+		return true
+	case RoleEditor:
+		switch requiredScope {
+		case "link:read", "link:write", "link:create",
+			"paste:read", "paste:write",
+			"secret:read", "secret:write",
+			"file:read", "file:write",
+			"request:read", "request:write",
+			"policy:read", "policy:write",
+			"webhook:read", "webhook:write":
+			return true
+		}
+		return false
+	case RoleViewer:
+		return strings.HasSuffix(requiredScope, ":read") && requiredScope != "audit:read"
+	case RoleAuditor:
+		return requiredScope == "audit:read" || requiredScope == "policy:read" || requiredScope == "link:read"
+	default:
+		return false
+	}
+}
+
 type User struct {
 	ID        uuid.UUID `json:"id"`
 	Email     string    `json:"email"`

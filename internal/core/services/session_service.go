@@ -98,9 +98,9 @@ func (s *SessionService) Login(ctx context.Context, email, password, ip, userAge
 		return nil, "", nil, domain.ErrInvalidPassword
 	}
 
-	ws, _, err := s.repo.GetOrCreateDefaultWorkspace(ctx)
+	wsID, role, err := s.repo.GetUserPrimaryWorkspace(ctx, user.ID)
 	if err != nil {
-		return nil, "", nil, fmt.Errorf("workspace resolution: %w", err)
+		return nil, "", nil, fmt.Errorf("workspace membership resolution: %w", err)
 	}
 
 	rawToken, err := domain.GenerateSecureToken(32)
@@ -119,7 +119,8 @@ func (s *SessionService) Login(ctx context.Context, email, password, ip, userAge
 	session := &domain.Session{
 		ID:          uuid.New(),
 		UserID:      user.ID,
-		WorkspaceID: ws.ID,
+		WorkspaceID: wsID,
+		Role:        role,
 		SessionHash: sessionHash,
 		CSRFToken:   csrfToken,
 		IP:          ip,

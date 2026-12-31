@@ -20,6 +20,7 @@ type Session struct {
 	ID          uuid.UUID `json:"id"`
 	UserID      uuid.UUID `json:"user_id"`
 	WorkspaceID uuid.UUID `json:"workspace_id"`
+	Role        Role      `json:"role,omitempty"`
 	SessionHash string    `json:"-"`
 	CSRFToken   string    `json:"csrf_token"`
 	IP          string    `json:"ip,omitempty"`
