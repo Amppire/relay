@@ -173,6 +173,9 @@ func (r *SQLiteRepository) CreateUser(ctx context.Context, user *domain.User, pa
 		VALUES (?, ?, ?, ?, ?, ?)
 	`, user.ID.String(), user.Email, user.Name, user.Status, user.CreatedAt, user.UpdatedAt)
 	if err != nil {
+		if strings.Contains(err.Error(), "UNIQUE constraint failed") {
+			return domain.ErrAlreadyExists
+		}
 		return err
 	}
 

@@ -11,9 +11,11 @@ import (
 )
 
 var (
-	ErrInvalidSession  = errors.New("invalid or expired session")
-	ErrInvalidPassword = errors.New("invalid email or password")
-	ErrCSRFMismatch    = errors.New("invalid or missing CSRF token")
+	ErrInvalidSession     = errors.New("invalid or expired session")
+	ErrInvalidPassword    = errors.New("invalid email or password")
+	ErrCSRFMismatch       = errors.New("invalid or missing CSRF token")
+	ErrValidation         = errors.New("validation error")
+	ErrRegistrationFailed = errors.New("registration failed")
 )
 
 type Session struct {

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"log/slog"
 	"mime"
 	"net/http"
 	"path/filepath"
@@ -33,9 +34,10 @@ func principalIdentity(r *http.Request) (uuid.UUID, *uuid.UUID) {
 }
 
 // authorizedWorkspaceForCreate returns the workspace and actor for resource creation.
-// Anonymous callers are permitted (returning uuid.Nil so services fall back to the default workspace).
-// Authenticated callers must hold at least one of requiredScopes; otherwise ok is false (HTTP 403).
-func authorizedWorkspaceForCreate(r *http.Request, requiredScopes ...string) (uuid.UUID, *uuid.UUID, string, bool) {
+// Anonymous callers (no credentials presented) are permitted and fall back to the default workspace.
+// If credentials were presented (Authorization header or session cookie) but no principal resolved,
+// statusCode is 401 Unauthorized. If authenticated without any required scope, statusCode is 403 Forbidden.
+func authorizedWorkspaceForCreate(r *http.Request, requiredScopes ...string) (uuid.UUID, *uuid.UUID, string, int) {
 	if sess := middleware.GetSessionFromContext(r.Context()); sess != nil {
 		allowed := false
 		for _, scope := range requiredScopes {
@@ -45,10 +47,10 @@ func authorizedWorkspaceForCreate(r *http.Request, requiredScopes ...string) (uu
 			}
 		}
 		if !allowed {
-			return uuid.Nil, nil, "user", false
+			return uuid.Nil, nil, "user", http.StatusForbidden
 		}
 		uid := sess.UserID
-		return sess.WorkspaceID, &uid, "user", true
+		return sess.WorkspaceID, &uid, "user", 0
 	}
 	if apiKey := middleware.GetAPIKeyFromContext(r.Context()); apiKey != nil {
 		allowed := false
@@ -59,12 +61,28 @@ func authorizedWorkspaceForCreate(r *http.Request, requiredScopes ...string) (uu
 			}
 		}
 		if !allowed {
-			return uuid.Nil, nil, "api_key", false
+			return uuid.Nil, nil, "api_key", http.StatusForbidden
 		}
 		kid := apiKey.ID
-		return apiKey.WorkspaceID, &kid, "api_key", true
+		return apiKey.WorkspaceID, &kid, "api_key", 0
 	}
-	return uuid.Nil, nil, "anonymous", true
+	if r.Header.Get("Authorization") != "" {
+		return uuid.Nil, nil, "api_key", http.StatusUnauthorized
+	}
+	if c, err := r.Cookie(middleware.SessionCookieName); err == nil && c.Value != "" {
+		return uuid.Nil, nil, "user", http.StatusUnauthorized
+	}
+	return uuid.Nil, nil, "anonymous", 0
+}
+
+func writeCreateAuthError(w http.ResponseWriter, statusCode int, forbiddenMsg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(statusCode)
+	if statusCode == http.StatusUnauthorized {
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "unauthorized: invalid or expired credentials"})
+		return
+	}
+	_ = json.NewEncoder(w).Encode(map[string]string{"error": forbiddenMsg})
 }
 
 func isJSONContentType(r *http.Request) bool {
@@ -120,11 +138,9 @@ func NewAPIHandler(
 
 // POST /api/v1/links
 func (h *APIHandler) CreateLink(w http.ResponseWriter, r *http.Request) {
-	wsID, _, _, allowed := authorizedWorkspaceForCreate(r, "link:write", "link:create")
-	if !allowed {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusForbidden)
-		_ = json.NewEncoder(w).Encode(map[string]string{"error": "forbidden: insufficient scope to create links"})
+	wsID, _, _, statusCode := authorizedWorkspaceForCreate(r, "link:write", "link:create")
+	if statusCode != 0 {
+		writeCreateAuthError(w, statusCode, "forbidden: insufficient scope to create links")
 		return
 	}
 
@@ -163,11 +179,9 @@ func (h *APIHandler) CreateLink(w http.ResponseWriter, r *http.Request) {
 
 // POST /api/v1/pastes
 func (h *APIHandler) CreatePaste(w http.ResponseWriter, r *http.Request) {
-	wsID, actorID, actorType, allowed := authorizedWorkspaceForCreate(r, "paste:write")
-	if !allowed {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusForbidden)
-		_ = json.NewEncoder(w).Encode(map[string]string{"error": "forbidden: insufficient scope to create pastes"})
+	wsID, actorID, actorType, statusCode := authorizedWorkspaceForCreate(r, "paste:write")
+	if statusCode != 0 {
+		writeCreateAuthError(w, statusCode, "forbidden: insufficient scope to create pastes")
 		return
 	}
 
@@ -205,11 +219,9 @@ func (h *APIHandler) CreatePaste(w http.ResponseWriter, r *http.Request) {
 
 // POST /api/v1/secrets
 func (h *APIHandler) CreateSecret(w http.ResponseWriter, r *http.Request) {
-	wsID, actorID, actorType, allowed := authorizedWorkspaceForCreate(r, "secret:write")
-	if !allowed {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusForbidden)
-		_ = json.NewEncoder(w).Encode(map[string]string{"error": "forbidden: insufficient scope to create secrets"})
+	wsID, actorID, actorType, statusCode := authorizedWorkspaceForCreate(r, "secret:write")
+	if statusCode != 0 {
+		writeCreateAuthError(w, statusCode, "forbidden: insufficient scope to create secrets")
 		return
 	}
 
@@ -379,6 +391,15 @@ func (h *APIHandler) CreateAPIKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	for _, scope := range req.Scopes {
+		if !domain.IsValidScope(scope) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "invalid scope format: scopes cannot contain commas or whitespace"})
+			return
+		}
+	}
+
 	// Restrict child key scopes so callers cannot mint keys with broader authority than their own
 	if sess := middleware.GetSessionFromContext(r.Context()); sess != nil {
 		if sess.Role != domain.RoleOwner && sess.Role != domain.RoleAdmin {
@@ -470,11 +491,9 @@ func (h *APIHandler) ListPolicies(w http.ResponseWriter, r *http.Request) {
 
 // POST /api/v1/files (multipart or binary encrypted stream)
 func (h *APIHandler) UploadFile(w http.ResponseWriter, r *http.Request) {
-	wsID, actorID, _, allowed := authorizedWorkspaceForCreate(r, "file:write")
-	if !allowed {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusForbidden)
-		_ = json.NewEncoder(w).Encode(map[string]string{"error": "forbidden: insufficient scope to upload files"})
+	wsID, actorID, _, statusCode := authorizedWorkspaceForCreate(r, "file:write")
+	if statusCode != 0 {
+		writeCreateAuthError(w, statusCode, "forbidden: insufficient scope to upload files")
 		return
 	}
 
@@ -546,11 +565,9 @@ func (h *APIHandler) DownloadFile(w http.ResponseWriter, r *http.Request) {
 
 // POST /api/v1/requests (create request portal)
 func (h *APIHandler) CreateRequestPortal(w http.ResponseWriter, r *http.Request) {
-	wsID, actorID, _, allowed := authorizedWorkspaceForCreate(r, "request:write")
-	if !allowed {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusForbidden)
-		_ = json.NewEncoder(w).Encode(map[string]string{"error": "forbidden: insufficient scope to create request portals"})
+	wsID, actorID, _, statusCode := authorizedWorkspaceForCreate(r, "request:write")
+	if statusCode != 0 {
+		writeCreateAuthError(w, statusCode, "forbidden: insufficient scope to create request portals")
 		return
 	}
 
@@ -729,8 +746,19 @@ func (h *APIHandler) Register(w http.ResponseWriter, r *http.Request) {
 	user, sess, rawToken, err := h.sessionService.Register(r.Context(), req, r.RemoteAddr, r.UserAgent())
 	if err != nil {
 		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusBadRequest)
-		_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+		if errors.Is(err, domain.ErrValidation) {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": strings.TrimPrefix(err.Error(), domain.ErrValidation.Error()+": ")})
+			return
+		}
+		if errors.Is(err, domain.ErrRegistrationFailed) {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "registration failed"})
+			return
+		}
+		slog.Error("user registration failed", "err", err)
+		w.WriteHeader(http.StatusInternalServerError)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "internal server error"})
 		return
 	}
 
@@ -771,8 +799,9 @@ func (h *APIHandler) Login(w http.ResponseWriter, r *http.Request) {
 			_ = json.NewEncoder(w).Encode(map[string]string{"error": "invalid email or password"})
 			return
 		}
+		slog.Error("user login failed", "err", err)
 		w.WriteHeader(http.StatusInternalServerError)
-		_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "authentication failed"})
 		return
 	}
 

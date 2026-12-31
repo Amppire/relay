@@ -40,14 +40,14 @@ func NewSessionService(repo ports.Repository) *SessionService {
 func (s *SessionService) Register(ctx context.Context, req RegisterRequest, ip, userAgent string) (*domain.User, *domain.Session, string, error) {
 	email := strings.TrimSpace(strings.ToLower(req.Email))
 	if _, err := mail.ParseAddress(email); err != nil {
-		return nil, nil, "", fmt.Errorf("invalid email address")
+		return nil, nil, "", fmt.Errorf("%w: invalid email address", domain.ErrValidation)
 	}
 
 	if len(req.Password) < 8 {
-		return nil, nil, "", fmt.Errorf("password must be at least 8 characters")
+		return nil, nil, "", fmt.Errorf("%w: password must be at least 8 characters", domain.ErrValidation)
 	}
 	if len(req.Password) > 72 {
-		return nil, nil, "", fmt.Errorf("password cannot exceed 72 characters")
+		return nil, nil, "", fmt.Errorf("%w: password cannot exceed 72 characters", domain.ErrValidation)
 	}
 
 	name := strings.TrimSpace(req.Name)
@@ -71,6 +71,9 @@ func (s *SessionService) Register(ctx context.Context, req RegisterRequest, ip, 
 	}
 
 	if err := s.repo.CreateUser(ctx, user, string(hashedPassword)); err != nil {
+		if errors.Is(err, domain.ErrAlreadyExists) {
+			return nil, nil, "", domain.ErrRegistrationFailed
+		}
 		return nil, nil, "", err
 	}
 
