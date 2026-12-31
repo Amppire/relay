@@ -10,11 +10,13 @@ import (
 type MemoryCache struct {
 	mu    sync.RWMutex
 	items map[string]*ports.ResolvedRedirect
+	gens  map[string]uint64
 }
 
 func NewMemoryCache() *MemoryCache {
 	return &MemoryCache{
 		items: make(map[string]*ports.ResolvedRedirect),
+		gens:  make(map[string]uint64),
 	}
 }
 
@@ -25,14 +27,31 @@ func (c *MemoryCache) Get(ctx context.Context, key string) (*ports.ResolvedRedir
 	return val, exists
 }
 
+func (c *MemoryCache) Generation(ctx context.Context, key string) uint64 {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.gens[key]
+}
+
 func (c *MemoryCache) Set(ctx context.Context, key string, val *ports.ResolvedRedirect) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.items[key] = val
 }
 
+func (c *MemoryCache) SetIfGeneration(ctx context.Context, key string, val *ports.ResolvedRedirect, expectedGen uint64) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.gens[key] != expectedGen {
+		return false
+	}
+	c.items[key] = val
+	return true
+}
+
 func (c *MemoryCache) Delete(ctx context.Context, key string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.gens[key]++
 	delete(c.items, key)
 }

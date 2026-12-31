@@ -131,18 +131,23 @@ func (s *LinkService) CreateRedirect(ctx context.Context, req CreateLinkRequest)
 		FallbackURL:   req.FallbackURL,
 	}
 
+	cacheKey := fmt.Sprintf("%s:%s", domainID.String(), slug)
+	var preCreateGen uint64
+	if s.cache != nil {
+		preCreateGen = s.cache.Generation(ctx, cacheKey)
+	}
+
 	if err := s.repo.CreateRedirectLink(ctx, res, link, redir); err != nil {
 		return nil, err
 	}
 
-	// Warm cache
+	// Warm cache only if no concurrent invalidation occurred since before insert
 	if s.cache != nil {
-		cacheKey := fmt.Sprintf("%s:%s", domainID.String(), slug)
-		s.cache.Set(ctx, cacheKey, &ports.ResolvedRedirect{
+		s.cache.SetIfGeneration(ctx, cacheKey, &ports.ResolvedRedirect{
 			Resource: res,
 			Link:     link,
 			Redirect: redir,
-		})
+		}, preCreateGen)
 	}
 
 	fullURL := fmt.Sprintf("%s/%s", s.defaultBaseURL, slug)
@@ -177,18 +182,23 @@ func (s *LinkService) ResolveAndTrack(ctx context.Context, hostname, slug string
 	}
 
 	if !hit {
+		var preLookupGen uint64
+		if s.cache != nil {
+			preLookupGen = s.cache.Generation(ctx, cacheKey)
+		}
 		resolved, err = s.repo.ResolveLink(ctx, d.ID, slug)
 		if err != nil {
 			return "", 0, err
 		}
 		if s.cache != nil {
-			s.cache.Set(ctx, cacheKey, resolved)
+			s.cache.SetIfGeneration(ctx, cacheKey, resolved, preLookupGen)
 		}
 	}
 
 	now := time.Now().UTC()
 	if err := resolved.Resource.IsAccessible(now); err != nil {
 		if resolved.Redirect.FallbackURL != nil {
+			telemetry.DefaultMetrics.IncRedirects()
 			return *resolved.Redirect.FallbackURL, 302, nil
 		}
 		return "", 0, err
@@ -204,6 +214,7 @@ func (s *LinkService) ResolveAndTrack(ctx context.Context, hostname, slug string
 		allowed, _, err := s.policyService.EvaluateAccess(ctx, resolved.Resource, evalCtx)
 		if !allowed || err != nil {
 			if resolved.Redirect.FallbackURL != nil {
+				telemetry.DefaultMetrics.IncRedirects()
 				return *resolved.Redirect.FallbackURL, 302, nil
 			}
 			return "", 0, domain.ErrPolicyDenied

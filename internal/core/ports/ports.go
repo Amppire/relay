@@ -89,7 +89,9 @@ type Repository interface {
 
 type Cache interface {
 	Get(ctx context.Context, key string) (*ResolvedRedirect, bool)
+	Generation(ctx context.Context, key string) uint64
 	Set(ctx context.Context, key string, val *ResolvedRedirect)
+	SetIfGeneration(ctx context.Context, key string, val *ResolvedRedirect, expectedGen uint64) bool
 	Delete(ctx context.Context, key string)
 }
 
