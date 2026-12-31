@@ -178,9 +178,24 @@ func (rl *RateLimiter) extractClientIP(r *http.Request) string {
 	if rl.isTrustedProxy(peerIP) {
 		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
 			parts := strings.Split(xff, ",")
-			clientIP := strings.TrimSpace(parts[0])
-			if net.ParseIP(clientIP) != nil {
-				return clientIP
+			hops := make([]string, 0, len(parts))
+			malformed := false
+			for _, part := range parts {
+				hop := strings.TrimSpace(part)
+				if net.ParseIP(hop) == nil {
+					malformed = true
+					break
+				}
+				hops = append(hops, hop)
+			}
+			if !malformed && len(hops) > 0 {
+				// Walk from right to left through trusted proxies and pick the first untrusted hop
+				for i := len(hops) - 1; i >= 0; i-- {
+					if !rl.isTrustedProxy(hops[i]) {
+						return hops[i]
+					}
+				}
+				return hops[0]
 			}
 		}
 	}
