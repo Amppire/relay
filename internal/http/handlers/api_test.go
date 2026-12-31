@@ -609,8 +609,8 @@ func TestPrometheusMetricsAndSSRFProtection(t *testing.T) {
 	router.ServeHTTP(mRec2, httptest.NewRequest(http.MethodGet, "/metrics", nil))
 	afterBody := mRec2.Body.String()
 
-	if parseMetricValue(t, afterBody, "relay_http_requests_total") <= beforeHTTP {
-		t.Errorf("expected relay_http_requests_total to increment")
+	if gotHTTP := parseMetricValue(t, afterBody, "relay_http_requests_total"); gotHTTP != beforeHTTP+6 {
+		t.Errorf("expected relay_http_requests_total to increment by 6 (5 ops + /metrics), got delta %d", gotHTTP-beforeHTTP)
 	}
 	if parseMetricValue(t, afterBody, "relay_redirects_total") != beforeRedirects+1 {
 		t.Errorf("expected relay_redirects_total to increment by 1")
@@ -1062,6 +1062,89 @@ func TestLinkAndAPIKeyAuthorizationAndWorkspaceIsolation(t *testing.T) {
 		t.Errorf("expected 403 Forbidden for read-only key DELETE /links/{id}, got %d", roDelRec.Code)
 	}
 
+	// Read-only key must NOT be able to create links in Alice's workspace
+	roCreateReq := httptest.NewRequest(http.MethodPost, "/api/v1/links", bytes.NewReader(linkBody))
+	roCreateReq.Header.Set("Content-Type", "application/json")
+	roCreateReq.Header.Set("Authorization", "Bearer "+roKeyResp.Token)
+	roCreateRec := httptest.NewRecorder()
+	router.ServeHTTP(roCreateRec, roCreateReq)
+	if roCreateRec.Code != http.StatusForbidden {
+		t.Errorf("expected 403 Forbidden for read-only key POST /links, got %d", roCreateRec.Code)
+	}
+
+	// Key with only api_key:write cannot escalate to "*" or broader scopes
+	keyMgrBody, _ := json.Marshal(services.CreateAPIKeyRequest{Name: "key-mgr", Scopes: []string{"api_key:write"}})
+	keyMgrReq := httptest.NewRequest(http.MethodPost, "/api/v1/api-keys", bytes.NewReader(keyMgrBody))
+	keyMgrReq.Header.Set("Content-Type", "application/json")
+	keyMgrReq.Header.Set("X-CSRF-Token", aliceCSRF)
+	keyMgrReq.AddCookie(aliceCookie)
+	keyMgrRec := httptest.NewRecorder()
+	router.ServeHTTP(keyMgrRec, keyMgrReq)
+	var keyMgrResp services.CreateAPIKeyResponse
+	_ = json.Unmarshal(keyMgrRec.Body.Bytes(), &keyMgrResp)
+
+	escalateBody, _ := json.Marshal(services.CreateAPIKeyRequest{Name: "escalated", Scopes: []string{"*"}})
+	escalateReq := httptest.NewRequest(http.MethodPost, "/api/v1/api-keys", bytes.NewReader(escalateBody))
+	escalateReq.Header.Set("Content-Type", "application/json")
+	escalateReq.Header.Set("Authorization", "Bearer "+keyMgrResp.Token)
+	escalateRec := httptest.NewRecorder()
+	router.ServeHTTP(escalateRec, escalateReq)
+	if escalateRec.Code != http.StatusForbidden {
+		t.Errorf("expected 403 Forbidden when api_key:write key attempts to mint '*' key, got %d", escalateRec.Code)
+	}
+
+	// Omitting scopes with api_key:write key must inherit caller scopes, not "*"
+	defaultScopeBody, _ := json.Marshal(services.CreateAPIKeyRequest{Name: "child-default"})
+	defaultScopeReq := httptest.NewRequest(http.MethodPost, "/api/v1/api-keys", bytes.NewReader(defaultScopeBody))
+	defaultScopeReq.Header.Set("Content-Type", "application/json")
+	defaultScopeReq.Header.Set("Authorization", "Bearer "+keyMgrResp.Token)
+	defaultScopeRec := httptest.NewRecorder()
+	router.ServeHTTP(defaultScopeRec, defaultScopeReq)
+	if defaultScopeRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 Created for child key with omitted scopes, got %d", defaultScopeRec.Code)
+	}
+	var childResp services.CreateAPIKeyResponse
+	_ = json.Unmarshal(defaultScopeRec.Body.Bytes(), &childResp)
+	if len(childResp.Scopes) != 1 || childResp.Scopes[0] != "api_key:write" {
+		t.Errorf("expected child key scopes to inherit [api_key:write], got %v", childResp.Scopes)
+	}
+
+	// Session user's created paste must belong to their isolated workspace (visible in GET /links & deletable)
+	pasteBody, _ := json.Marshal(services.CreatePasteRequest{Content: "alice private paste", Slug: "alice-paste-iso"})
+	alicePasteReq := httptest.NewRequest(http.MethodPost, "/api/v1/pastes", bytes.NewReader(pasteBody))
+	alicePasteReq.Header.Set("Content-Type", "application/json")
+	alicePasteReq.Header.Set("X-CSRF-Token", aliceCSRF)
+	alicePasteReq.AddCookie(aliceCookie)
+	alicePasteRec := httptest.NewRecorder()
+	router.ServeHTTP(alicePasteRec, alicePasteReq)
+	if alicePasteRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 Created for Alice's paste, got %d", alicePasteRec.Code)
+	}
+	var alicePaste services.CreatePasteResponse
+	_ = json.Unmarshal(alicePasteRec.Body.Bytes(), &alicePaste)
+
+	aliceListReq := httptest.NewRequest(http.MethodGet, "/api/v1/links", nil)
+	aliceListReq.AddCookie(aliceCookie)
+	aliceListRec := httptest.NewRecorder()
+	router.ServeHTTP(aliceListRec, aliceListReq)
+	if aliceListRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK for Alice's GET /links, got %d", aliceListRec.Code)
+	}
+	var aliceLinks []domain.LinkItem
+	if err := json.Unmarshal(aliceListRec.Body.Bytes(), &aliceLinks); err != nil {
+		t.Fatalf("failed to decode Alice's links: %v", err)
+	}
+	foundPaste := false
+	for _, l := range aliceLinks {
+		if l.LinkID == alicePaste.LinkID {
+			foundPaste = true
+			break
+		}
+	}
+	if !foundPaste {
+		t.Errorf("expected Alice's paste %s to appear in her workspace link listing", alicePaste.LinkID)
+	}
+
 	// 4. Register Bob (gets his own isolated workspace) -> cannot list or delete Alice's link
 	bobCookie, bobCSRF := registerTestUser(t, router, "bob-iso@example.com", "strongpassword123", "Bob")
 
@@ -1069,8 +1152,13 @@ func TestLinkAndAPIKeyAuthorizationAndWorkspaceIsolation(t *testing.T) {
 	bobListReq.AddCookie(bobCookie)
 	bobListRec := httptest.NewRecorder()
 	router.ServeHTTP(bobListRec, bobListReq)
+	if bobListRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK for Bob's GET /links, got %d: %s", bobListRec.Code, bobListRec.Body.String())
+	}
 	var bobLinks []domain.LinkItem
-	_ = json.Unmarshal(bobListRec.Body.Bytes(), &bobLinks)
+	if err := json.Unmarshal(bobListRec.Body.Bytes(), &bobLinks); err != nil {
+		t.Fatalf("failed to decode Bob's links: %v", err)
+	}
 	if len(bobLinks) != 0 {
 		t.Errorf("expected Bob's isolated workspace to have 0 links, got %d", len(bobLinks))
 	}
@@ -1104,6 +1192,46 @@ func TestRateLimiterIgnoresUntrustedXForwardedFor(t *testing.T) {
 		if i == 2 && rec.Code != http.StatusTooManyRequests {
 			t.Fatalf("expected 429 Too Many Requests despite spoofed X-Forwarded-For, got %d", rec.Code)
 		}
+	}
+
+	// Behind a configured trusted proxy, spoofing the leftmost XFF prefix must not bypass rate limiting
+	t.Setenv("RELAY_TRUSTED_PROXIES", "10.0.0.1")
+	proxyLimiter := security.NewRateLimiter(2, 1*time.Minute)
+	proxyHandler := security.PreservePeerIP(proxyLimiter.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})))
+
+	for i, prefix := range []string{"1.1.1.1", "2.2.2.2", "3.3.3.3"} {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", nil)
+		req.RemoteAddr = "10.0.0.1:44321"
+		req.Header.Set("X-Forwarded-For", fmt.Sprintf("%s, 198.51.100.99", prefix))
+		rec := httptest.NewRecorder()
+		proxyHandler.ServeHTTP(rec, req)
+
+		if i < 2 && rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK for proxied request %d, got %d", i+1, rec.Code)
+		}
+		if i == 2 && rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("expected 429 Too Many Requests when spoofing leftmost XFF prefix via trusted proxy, got %d", rec.Code)
+		}
+	}
+}
+
+func TestMemoryCacheGenerationPreventsStaleFillAfterDelete(t *testing.T) {
+	c := cache.NewMemoryCache()
+	ctx := context.Background()
+	key := "dom:slug"
+
+	genBeforeRead := c.Generation(ctx, key)
+	// Concurrent delete occurs while DB lookup is in flight
+	c.Delete(ctx, key)
+
+	// Stale fill from before delete must be rejected
+	if stored := c.SetIfGeneration(ctx, key, nil, genBeforeRead); stored {
+		t.Fatalf("expected SetIfGeneration to reject stale fill after concurrent Delete")
+	}
+	if _, ok := c.Get(ctx, key); ok {
+		t.Fatalf("expected key to remain absent after rejected stale fill")
 	}
 }
 
