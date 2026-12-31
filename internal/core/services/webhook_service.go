@@ -35,10 +35,10 @@ func NewWebhookDispatcher(repo ports.Repository) *WebhookDispatcher {
 
 func (d *WebhookDispatcher) RegisterWebhook(ctx context.Context, req CreateWebhookRequest) (*domain.Webhook, error) {
 	if req.URL == "" {
-		return nil, fmt.Errorf("url cannot be empty")
+		return nil, fmt.Errorf("%w: url cannot be empty", security.ErrInvalidDestinationURL)
 	}
 
-	if err := security.ValidateDestinationURL(req.URL); err != nil {
+	if err := security.ValidateDestinationURL(ctx, req.URL); err != nil {
 		return nil, fmt.Errorf("invalid webhook url: %w", err)
 	}
 
