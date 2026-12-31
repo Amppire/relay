@@ -176,7 +176,7 @@ func (rl *RateLimiter) extractClientIP(r *http.Request) string {
 	}
 
 	if rl.isTrustedProxy(peerIP) {
-		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		if xff := strings.Join(r.Header.Values("X-Forwarded-For"), ","); xff != "" {
 			parts := strings.Split(xff, ",")
 			hops := make([]string, 0, len(parts))
 			malformed := false
