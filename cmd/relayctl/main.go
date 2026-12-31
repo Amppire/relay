@@ -492,17 +492,40 @@ func runKeysCmd(args []string) {
 		fs := flag.NewFlagSet("keys create", flag.ExitOnError)
 		name := fs.String("name", "cli-key", "Name of the API key")
 		scopes := fs.String("scopes", "*", "Comma-separated scopes")
-		endpoint := fs.String("endpoint", "http://localhost:8080", "Relay server address")
+		endpointFlag := fs.String("endpoint", "", "Relay server address")
+		tokenFlag := fs.String("token", "", "Bearer API key with api_key:write scope (or set RELAY_API_KEY / active profile)")
 		_ = fs.Parse(args[1:])
 
-		scopeList := strings.Split(*scopes, ",")
+		endpoint, token := ResolveTarget(*endpointFlag, *tokenFlag)
+		if token == "" {
+			fmt.Fprintln(os.Stderr, "Error: authentication required to create API keys.")
+			fmt.Fprintln(os.Stderr, "Pass --token, set RELAY_API_KEY, or configure a profile with 'relayctl config set'.")
+			fmt.Fprintln(os.Stderr, "To bootstrap your first key, register/login via POST /api/v1/auth/register or /api/v1/auth/login and call POST /api/v1/api-keys with your session cookie and X-CSRF-Token.")
+			os.Exit(1)
+		}
+
+		rawScopes := strings.Split(*scopes, ",")
+		scopeList := make([]string, 0, len(rawScopes))
+		for _, s := range rawScopes {
+			if trimmed := strings.TrimSpace(s); trimmed != "" {
+				scopeList = append(scopeList, trimmed)
+			}
+		}
 		payload, _ := json.Marshal(services.CreateAPIKeyRequest{
 			Name:   *name,
 			Scopes: scopeList,
 		})
 
-		url := strings.TrimRight(*endpoint, "/") + "/api/v1/api-keys"
-		resp, err := http.Post(url, "application/json", bytes.NewReader(payload))
+		url := strings.TrimRight(endpoint, "/") + "/api/v1/api-keys"
+		req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(payload))
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Failed to build request: %v\n", err)
+			os.Exit(1)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+token)
+
+		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Failed to connect: %v\n", err)
 			os.Exit(1)
