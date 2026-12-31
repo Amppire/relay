@@ -99,11 +99,18 @@ func (k *APIKey) HasScope(requiredScope string) bool {
 	return false
 }
 
+// IsValidScope checks that an individual scope string does not contain separators or whitespace.
+func IsValidScope(scope string) bool {
+	if scope == "" {
+		return false
+	}
+	return !strings.ContainsAny(scope, ", \t\r\n")
+}
+
 // CoversScope reports whether this key's authority is a superset of requestedScope,
 // preventing a child key from escalating beyond its parent key's permissions.
 func (k *APIKey) CoversScope(requestedScope string) bool {
-	requestedScope = strings.TrimSpace(requestedScope)
-	if requestedScope == "" {
+	if !IsValidScope(requestedScope) {
 		return false
 	}
 	for _, s := range k.Scopes {

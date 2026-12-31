@@ -16,7 +16,7 @@ import (
 type CreateAPIKeyRequest struct {
 	WorkspaceID uuid.UUID  `json:"workspace_id,omitempty"`
 	Name        string     `json:"name"`
-	Scopes      []string   `json:"scopes"`
+	Scopes      []string   `json:"scopes,omitempty"`
 	ExpiresAt   *time.Time `json:"expires_at,omitempty"`
 }
 
