@@ -12,7 +12,8 @@ import (
 )
 
 type CreateRequestPortalInput struct {
-	PublicKey string     `json:"public_key"` // Base64 X25519 public key
+	WorkspaceID uuid.UUID  `json:"-"`
+	PublicKey   string     `json:"public_key"` // Base64 X25519 public key
 	Title     string     `json:"title,omitempty"`
 	Slug      string     `json:"slug,omitempty"`
 	ExpiresAt *time.Time `json:"expires_at,omitempty"`
@@ -40,6 +41,11 @@ func (s *RequestService) CreatePortal(ctx context.Context, input CreateRequestPo
 		return "", err
 	}
 
+	workspaceID := ws.ID
+	if input.WorkspaceID != uuid.Nil {
+		workspaceID = input.WorkspaceID
+	}
+
 	slug := input.Slug
 	if slug == "" {
 		slug = generateRandomSlug(8)
@@ -51,7 +57,7 @@ func (s *RequestService) CreatePortal(ctx context.Context, input CreateRequestPo
 
 	res := &domain.Resource{
 		ID:          resID,
-		WorkspaceID: ws.ID,
+		WorkspaceID: workspaceID,
 		CreatedBy:   actorID,
 		Type:        domain.ResourceTypeRequest,
 		Name:        input.Title,

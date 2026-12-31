@@ -99,6 +99,32 @@ func (k *APIKey) HasScope(requiredScope string) bool {
 	return false
 }
 
+// CoversScope reports whether this key's authority is a superset of requestedScope,
+// preventing a child key from escalating beyond its parent key's permissions.
+func (k *APIKey) CoversScope(requestedScope string) bool {
+	requestedScope = strings.TrimSpace(requestedScope)
+	if requestedScope == "" {
+		return false
+	}
+	for _, s := range k.Scopes {
+		if s == "*" {
+			return true
+		}
+	}
+	if requestedScope == "*" {
+		return false
+	}
+	if strings.HasSuffix(requestedScope, ":*") {
+		for _, s := range k.Scopes {
+			if s == requestedScope {
+				return true
+			}
+		}
+		return false
+	}
+	return k.HasScope(requestedScope)
+}
+
 func (k *APIKey) IsActive(now time.Time) bool {
 	if k.RevokedAt != nil && !k.RevokedAt.After(now) {
 		return false

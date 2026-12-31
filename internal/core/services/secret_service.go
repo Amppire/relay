@@ -15,6 +15,7 @@ import (
 )
 
 type CreateSecretRequest struct {
+	WorkspaceID       uuid.UUID  `json:"-"`
 	Ciphertext        string     `json:"ciphertext"` // Base64 encoded
 	Nonce             string     `json:"nonce"`      // Base64 encoded
 	Cipher            string     `json:"cipher,omitempty"`
@@ -104,6 +105,11 @@ func (s *SecretService) CreateSecret(ctx context.Context, req CreateSecretReques
 		return nil, fmt.Errorf("workspace: %w", err)
 	}
 
+	workspaceID := ws.ID
+	if req.WorkspaceID != uuid.Nil {
+		workspaceID = req.WorkspaceID
+	}
+
 	domainID := defaultDomain.ID
 	if req.Hostname != "" && req.Hostname != defaultDomain.Hostname {
 		d, err := s.repo.GetDomainByHostname(ctx, req.Hostname)
@@ -130,7 +136,7 @@ func (s *SecretService) CreateSecret(ctx context.Context, req CreateSecretReques
 
 	res := &domain.Resource{
 		ID:          resourceID,
-		WorkspaceID: ws.ID,
+		WorkspaceID: workspaceID,
 		CreatedBy:   actorID,
 		Type:        domain.ResourceTypeSecret,
 		Name:        req.Title,
@@ -170,7 +176,7 @@ func (s *SecretService) CreateSecret(ctx context.Context, req CreateSecretReques
 
 	_ = s.repo.RecordAuditEvent(ctx, &domain.AuditEvent{
 		ID:          uuid.New(),
-		WorkspaceID: ws.ID,
+		WorkspaceID: workspaceID,
 		ActorID:     actorID,
 		ActorType:   actorType,
 		Action:      "secret.create",

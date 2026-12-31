@@ -13,6 +13,7 @@ import (
 )
 
 type CreatePasteRequest struct {
+	WorkspaceID    uuid.UUID          `json:"-"`
 	Content        string             `json:"content"`
 	Format         domain.PasteFormat `json:"format,omitempty"` // plaintext, markdown, code
 	Language       string             `json:"language,omitempty"`
@@ -59,6 +60,11 @@ func (s *PasteService) CreatePaste(ctx context.Context, req CreatePasteRequest, 
 		return nil, fmt.Errorf("resolve workspace: %w", err)
 	}
 
+	workspaceID := ws.ID
+	if req.WorkspaceID != uuid.Nil {
+		workspaceID = req.WorkspaceID
+	}
+
 	domainID := defaultDomain.ID
 	if req.Hostname != "" && req.Hostname != defaultDomain.Hostname {
 		d, err := s.repo.GetDomainByHostname(ctx, req.Hostname)
@@ -84,7 +90,7 @@ func (s *PasteService) CreatePaste(ctx context.Context, req CreatePasteRequest, 
 
 	res := &domain.Resource{
 		ID:          resourceID,
-		WorkspaceID: ws.ID,
+		WorkspaceID: workspaceID,
 		CreatedBy:   actorID,
 		Type:        domain.ResourceTypePaste,
 		Name:        req.Title,
@@ -122,7 +128,7 @@ func (s *PasteService) CreatePaste(ctx context.Context, req CreatePasteRequest, 
 	// Record audit event
 	_ = s.repo.RecordAuditEvent(ctx, &domain.AuditEvent{
 		ID:          uuid.New(),
-		WorkspaceID: ws.ID,
+		WorkspaceID: workspaceID,
 		ActorID:     actorID,
 		ActorType:   actorType,
 		Action:      "paste.create",

@@ -32,6 +32,41 @@ func principalIdentity(r *http.Request) (uuid.UUID, *uuid.UUID) {
 	return uuid.Nil, nil
 }
 
+// authorizedWorkspaceForCreate returns the workspace and actor for resource creation.
+// Anonymous callers are permitted (returning uuid.Nil so services fall back to the default workspace).
+// Authenticated callers must hold at least one of requiredScopes; otherwise ok is false (HTTP 403).
+func authorizedWorkspaceForCreate(r *http.Request, requiredScopes ...string) (uuid.UUID, *uuid.UUID, string, bool) {
+	if sess := middleware.GetSessionFromContext(r.Context()); sess != nil {
+		allowed := false
+		for _, scope := range requiredScopes {
+			if domain.RoleHasScope(sess.Role, scope) {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			return uuid.Nil, nil, "user", false
+		}
+		uid := sess.UserID
+		return sess.WorkspaceID, &uid, "user", true
+	}
+	if apiKey := middleware.GetAPIKeyFromContext(r.Context()); apiKey != nil {
+		allowed := false
+		for _, scope := range requiredScopes {
+			if apiKey.HasScope(scope) {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			return uuid.Nil, nil, "api_key", false
+		}
+		kid := apiKey.ID
+		return apiKey.WorkspaceID, &kid, "api_key", true
+	}
+	return uuid.Nil, nil, "anonymous", true
+}
+
 func isJSONContentType(r *http.Request) bool {
 	ct := r.Header.Get("Content-Type")
 	if ct == "" {
@@ -85,13 +120,21 @@ func NewAPIHandler(
 
 // POST /api/v1/links
 func (h *APIHandler) CreateLink(w http.ResponseWriter, r *http.Request) {
+	wsID, _, _, allowed := authorizedWorkspaceForCreate(r, "link:write", "link:create")
+	if !allowed {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "forbidden: insufficient scope to create links"})
+		return
+	}
+
 	var req services.CreateLinkRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, `{"error":"invalid json body"}`, http.StatusBadRequest)
 		return
 	}
 
-	if wsID, _ := principalIdentity(r); wsID != uuid.Nil {
+	if wsID != uuid.Nil {
 		req.WorkspaceID = wsID
 	}
 
@@ -120,18 +163,22 @@ func (h *APIHandler) CreateLink(w http.ResponseWriter, r *http.Request) {
 
 // POST /api/v1/pastes
 func (h *APIHandler) CreatePaste(w http.ResponseWriter, r *http.Request) {
+	wsID, actorID, actorType, allowed := authorizedWorkspaceForCreate(r, "paste:write")
+	if !allowed {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "forbidden: insufficient scope to create pastes"})
+		return
+	}
+
 	var req services.CreatePasteRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, `{"error":"invalid json body"}`, http.StatusBadRequest)
 		return
 	}
 
-	var actorID *uuid.UUID
-	actorType := "anonymous"
-
-	if apiKey := middleware.GetAPIKeyFromContext(r.Context()); apiKey != nil {
-		actorID = &apiKey.ID
-		actorType = "api_key"
+	if wsID != uuid.Nil {
+		req.WorkspaceID = wsID
 	}
 
 	resp, err := h.pasteService.CreatePaste(r.Context(), req, actorID, actorType)
@@ -158,18 +205,22 @@ func (h *APIHandler) CreatePaste(w http.ResponseWriter, r *http.Request) {
 
 // POST /api/v1/secrets
 func (h *APIHandler) CreateSecret(w http.ResponseWriter, r *http.Request) {
+	wsID, actorID, actorType, allowed := authorizedWorkspaceForCreate(r, "secret:write")
+	if !allowed {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "forbidden: insufficient scope to create secrets"})
+		return
+	}
+
 	var req services.CreateSecretRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, `{"error":"invalid json body"}`, http.StatusBadRequest)
 		return
 	}
 
-	var actorID *uuid.UUID
-	actorType := "anonymous"
-
-	if apiKey := middleware.GetAPIKeyFromContext(r.Context()); apiKey != nil {
-		actorID = &apiKey.ID
-		actorType = "api_key"
+	if wsID != uuid.Nil {
+		req.WorkspaceID = wsID
 	}
 
 	resp, err := h.secretService.CreateSecret(r.Context(), req, actorID, actorType)
@@ -328,6 +379,40 @@ func (h *APIHandler) CreateAPIKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Restrict child key scopes so callers cannot mint keys with broader authority than their own
+	if sess := middleware.GetSessionFromContext(r.Context()); sess != nil {
+		if sess.Role != domain.RoleOwner && sess.Role != domain.RoleAdmin {
+			if len(req.Scopes) == 0 {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusForbidden)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "forbidden: explicit scopes required for non-admin roles"})
+				return
+			}
+			for _, scope := range req.Scopes {
+				if scope == "*" || !domain.RoleHasScope(sess.Role, scope) {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusForbidden)
+					_ = json.NewEncoder(w).Encode(map[string]string{"error": "forbidden: requested scope exceeds caller role permissions"})
+					return
+				}
+			}
+		}
+	} else if callerKey := middleware.GetAPIKeyFromContext(r.Context()); callerKey != nil {
+		if len(req.Scopes) == 0 {
+			// Default to caller's own scopes instead of escalating to "*"
+			req.Scopes = append([]string(nil), callerKey.Scopes...)
+		} else {
+			for _, scope := range req.Scopes {
+				if !callerKey.CoversScope(scope) {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusForbidden)
+					_ = json.NewEncoder(w).Encode(map[string]string{"error": "forbidden: requested scope exceeds calling API key permissions"})
+					return
+				}
+			}
+		}
+	}
+
 	// Always derive workspace from the authenticated principal
 	req.WorkspaceID = wsID
 
@@ -385,17 +470,21 @@ func (h *APIHandler) ListPolicies(w http.ResponseWriter, r *http.Request) {
 
 // POST /api/v1/files (multipart or binary encrypted stream)
 func (h *APIHandler) UploadFile(w http.ResponseWriter, r *http.Request) {
+	wsID, actorID, _, allowed := authorizedWorkspaceForCreate(r, "file:write")
+	if !allowed {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "forbidden: insufficient scope to upload files"})
+		return
+	}
+
 	filename := r.Header.Get("X-Relay-Filename")
 	if filename == "" {
 		filename = "encrypted.bin"
 	}
 
-	var actorID *uuid.UUID
-	if apiKey := middleware.GetAPIKeyFromContext(r.Context()); apiKey != nil {
-		actorID = &apiKey.ID
-	}
-
 	link, shareURL, err := h.fileService.UploadEncryptedFile(r.Context(), services.CreateFileRequest{
+		WorkspaceID: wsID,
 		Filename:    filename,
 		ContentType: r.Header.Get("Content-Type"),
 	}, r.Body, actorID)
@@ -457,15 +546,22 @@ func (h *APIHandler) DownloadFile(w http.ResponseWriter, r *http.Request) {
 
 // POST /api/v1/requests (create request portal)
 func (h *APIHandler) CreateRequestPortal(w http.ResponseWriter, r *http.Request) {
+	wsID, actorID, _, allowed := authorizedWorkspaceForCreate(r, "request:write")
+	if !allowed {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "forbidden: insufficient scope to create request portals"})
+		return
+	}
+
 	var input services.CreateRequestPortalInput
 	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
 		http.Error(w, `{"error":"invalid json body"}`, http.StatusBadRequest)
 		return
 	}
 
-	var actorID *uuid.UUID
-	if apiKey := middleware.GetAPIKeyFromContext(r.Context()); apiKey != nil {
-		actorID = &apiKey.ID
+	if wsID != uuid.Nil {
+		input.WorkspaceID = wsID
 	}
 
 	url, err := h.requestService.CreatePortal(r.Context(), input, actorID)
