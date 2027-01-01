@@ -28,6 +28,7 @@ func runFileCmd(args []string) {
 		fs := flag.NewFlagSet("file send", flag.ExitOnError)
 		endpoint := fs.String("endpoint", "", "Relay server address")
 		token := fs.String("token", "", "API key (optional)")
+		allowInsecureHTTP := fs.Bool("allow-insecure-http", false, "Allow sending API tokens over plaintext HTTP to remote hosts")
 		_ = fs.Parse(args[1:])
 
 		if fs.NArg() < 1 {
@@ -56,11 +57,8 @@ func runFileCmd(args []string) {
 		req, _ := http.NewRequest(http.MethodPost, url, bytes.NewReader(ciphertext))
 		req.Header.Set("Content-Type", "application/octet-stream")
 		req.Header.Set("X-Relay-Filename", filepath.Base(filePath))
-		if targetToken != "" {
-			req.Header.Set("Authorization", "Bearer "+targetToken)
-		}
 
-		resp, err := http.DefaultClient.Do(req)
+		resp, err := DoCLIRequest(req, targetToken, *allowInsecureHTTP)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Upload error: %v\n", err)
 			os.Exit(1)
@@ -94,6 +92,7 @@ func runRequestCmd(args []string) {
 		name := fs.String("name", "Secure Secret Request", "Title for portal")
 		endpoint := fs.String("endpoint", "", "Relay server address")
 		token := fs.String("token", "", "API key (optional)")
+		allowInsecureHTTP := fs.Bool("allow-insecure-http", false, "Allow sending API tokens over plaintext HTTP to remote hosts")
 		_ = fs.Parse(args[1:])
 
 		// 1. Generate X25519 asymmetric keypair locally
@@ -113,11 +112,8 @@ func runRequestCmd(args []string) {
 
 		req, _ := http.NewRequest(http.MethodPost, url, bytes.NewReader(payload))
 		req.Header.Set("Content-Type", "application/json")
-		if targetToken != "" {
-			req.Header.Set("Authorization", "Bearer "+targetToken)
-		}
 
-		resp, err := http.DefaultClient.Do(req)
+		resp, err := DoCLIRequest(req, targetToken, *allowInsecureHTTP)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Request portal error: %v\n", err)
 			os.Exit(1)
