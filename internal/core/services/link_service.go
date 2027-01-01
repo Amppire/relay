@@ -204,12 +204,16 @@ func (s *LinkService) ResolveAndTrack(ctx context.Context, hostname, slug string
 		return "", 0, err
 	}
 
-	// Policy enforcement
-	if s.policyService != nil {
+	// Policy enforcement (refresh persisted access count when a policy is bound)
+	if s.policyService != nil && resolved.Resource.PolicyID != nil {
+		currentCount := resolved.Resource.AccessCount
+		if freshRes, fetchErr := s.repo.GetResourceByID(ctx, resolved.Resource.ID); fetchErr == nil {
+			currentCount = freshRes.AccessCount
+		}
 		evalCtx := domain.EvaluationContext{
 			ClientIP:    clientIP,
 			CurrentTime: now,
-			AccessCount: resolved.Resource.AccessCount,
+			AccessCount: currentCount,
 		}
 		allowed, _, err := s.policyService.EvaluateAccess(ctx, resolved.Resource, evalCtx)
 		if !allowed || err != nil {
@@ -221,8 +225,14 @@ func (s *LinkService) ResolveAndTrack(ctx context.Context, hostname, slug string
 		}
 	}
 
-	// Increment access count asynchronously or atomically
-	_ = s.repo.IncrementAccessCount(ctx, resolved.Resource.ID)
+	// Atomically enforce max_accesses and increment access count in the database
+	if _, err := s.repo.ConsumeResourceAccess(ctx, resolved.Resource.ID); err != nil {
+		if resolved.Redirect.FallbackURL != nil && (err == domain.ErrMaxAccessCount || err == domain.ErrRevoked) {
+			telemetry.DefaultMetrics.IncRedirects()
+			return *resolved.Redirect.FallbackURL, 302, nil
+		}
+		return "", 0, err
+	}
 	telemetry.DefaultMetrics.IncRedirects()
 
 	// Async analytics

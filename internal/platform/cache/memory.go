@@ -54,3 +54,10 @@ func (c *MemoryCache) Delete(ctx context.Context, key string) {
 	c.invalidationGen++
 	delete(c.items, key)
 }
+
+func (c *MemoryCache) Clear(ctx context.Context) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.invalidationGen++
+	c.items = make(map[string]*ports.ResolvedRedirect)
+}

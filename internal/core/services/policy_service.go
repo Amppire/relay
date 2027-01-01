@@ -21,6 +21,7 @@ type CreatePolicyRequest struct {
 type PolicyService struct {
 	repo      ports.Repository
 	evaluator domain.Evaluator
+	cache     ports.Cache
 }
 
 func NewPolicyService(repo ports.Repository, evaluator domain.Evaluator) *PolicyService {
@@ -31,6 +32,11 @@ func NewPolicyService(repo ports.Repository, evaluator domain.Evaluator) *Policy
 		repo:      repo,
 		evaluator: evaluator,
 	}
+}
+
+// SetCache attaches the redirect cache so policy deletions invalidate cached redirect entries.
+func (s *PolicyService) SetCache(c ports.Cache) {
+	s.cache = c
 }
 
 func (s *PolicyService) CreatePolicy(ctx context.Context, req CreatePolicyRequest, actorID *uuid.UUID) (*domain.Policy, error) {
@@ -100,6 +106,9 @@ func (s *PolicyService) ListPolicies(ctx context.Context, workspaceID uuid.UUID)
 func (s *PolicyService) DeletePolicy(ctx context.Context, workspaceID, id uuid.UUID, actorID *uuid.UUID) error {
 	if err := s.repo.DeletePolicy(ctx, workspaceID, id); err != nil {
 		return err
+	}
+	if s.cache != nil {
+		s.cache.Clear(ctx)
 	}
 	_ = s.repo.RecordAuditEvent(ctx, &domain.AuditEvent{
 		ID:          uuid.New(),
