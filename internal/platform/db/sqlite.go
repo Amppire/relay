@@ -164,9 +164,9 @@ func (r *SQLiteRepository) CreateUser(ctx context.Context, user *domain.User, pa
 	defer tx.Rollback()
 
 	_, err = tx.ExecContext(ctx, `
-		INSERT INTO users (id, email, name, status, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?)
-	`, user.ID.String(), user.Email, user.Name, user.Status, user.CreatedAt, user.UpdatedAt)
+		INSERT INTO users (id, email, name, status, email_verified_at, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+	`, user.ID.String(), user.Email, user.Name, user.Status, user.EmailVerifiedAt, user.CreatedAt, user.UpdatedAt)
 	if err != nil {
 		if isUniqueConstraintErr(err) {
 			return domain.ErrAlreadyExists
@@ -213,9 +213,9 @@ func (r *SQLiteRepository) CreateOIDCUser(ctx context.Context, user *domain.User
 	defer tx.Rollback()
 
 	_, err = tx.ExecContext(ctx, `
-		INSERT INTO users (id, email, name, status, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?)
-	`, user.ID.String(), user.Email, user.Name, user.Status, user.CreatedAt, user.UpdatedAt)
+		INSERT INTO users (id, email, name, status, email_verified_at, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+	`, user.ID.String(), user.Email, user.Name, user.Status, user.EmailVerifiedAt, user.CreatedAt, user.UpdatedAt)
 	if err != nil {
 		if isUniqueConstraintErr(err) {
 			return domain.ErrAlreadyExists
@@ -266,15 +266,16 @@ func (r *SQLiteRepository) CreateOIDCUser(ctx context.Context, user *domain.User
 
 func (r *SQLiteRepository) GetUserByOIDCIdentity(ctx context.Context, issuer, subject string) (*domain.User, error) {
 	row := r.db.QueryRowContext(ctx, `
-		SELECT u.id, u.email, u.name, u.status, u.created_at, u.updated_at
+		SELECT u.id, u.email, u.name, u.status, u.email_verified_at, u.created_at, u.updated_at
 		FROM user_oidc_identities oi
 		JOIN users u ON u.id = oi.user_id
 		WHERE oi.issuer = ? AND oi.subject = ?
 	`, issuer, subject)
 
 	var id, uEmail, name, status string
+	var verifiedAt *time.Time
 	var created, updated time.Time
-	if err := row.Scan(&id, &uEmail, &name, &status, &created, &updated); err != nil {
+	if err := row.Scan(&id, &uEmail, &name, &status, &verifiedAt, &created, &updated); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, domain.ErrNotFound
 		}
@@ -283,12 +284,14 @@ func (r *SQLiteRepository) GetUserByOIDCIdentity(ctx context.Context, issuer, su
 
 	pid, _ := uuid.Parse(id)
 	return &domain.User{
-		ID:        pid,
-		Email:     uEmail,
-		Name:      name,
-		Status:    status,
-		CreatedAt: created,
-		UpdatedAt: updated,
+		ID:              pid,
+		Email:           uEmail,
+		Name:            name,
+		Status:          status,
+		EmailVerified:   verifiedAt != nil,
+		EmailVerifiedAt: verifiedAt,
+		CreatedAt:       created,
+		UpdatedAt:       updated,
 	}, nil
 }
 
@@ -318,15 +321,16 @@ func (r *SQLiteRepository) GetUserPrimaryWorkspace(ctx context.Context, userID u
 
 func (r *SQLiteRepository) GetUserByEmail(ctx context.Context, email string) (*domain.User, string, error) {
 	row := r.db.QueryRowContext(ctx, `
-		SELECT u.id, u.email, u.name, u.status, u.created_at, u.updated_at, c.password_hash
+		SELECT u.id, u.email, u.name, u.status, u.email_verified_at, u.created_at, u.updated_at, c.password_hash
 		FROM users u
 		JOIN user_credentials c ON c.user_id = u.id
 		WHERE u.email = ?
 	`, email)
 
 	var id, uEmail, name, status, hash string
+	var verifiedAt *time.Time
 	var created, updated time.Time
-	if err := row.Scan(&id, &uEmail, &name, &status, &created, &updated, &hash); err != nil {
+	if err := row.Scan(&id, &uEmail, &name, &status, &verifiedAt, &created, &updated, &hash); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, "", domain.ErrNotFound
 		}
@@ -335,14 +339,118 @@ func (r *SQLiteRepository) GetUserByEmail(ctx context.Context, email string) (*d
 
 	pid, _ := uuid.Parse(id)
 	user := &domain.User{
-		ID:        pid,
-		Email:     uEmail,
-		Name:      name,
-		Status:    status,
-		CreatedAt: created,
-		UpdatedAt: updated,
+		ID:              pid,
+		Email:           uEmail,
+		Name:            name,
+		Status:          status,
+		EmailVerified:   verifiedAt != nil,
+		EmailVerifiedAt: verifiedAt,
+		CreatedAt:       created,
+		UpdatedAt:       updated,
 	}
 	return user, hash, nil
+}
+
+func (r *SQLiteRepository) CreateEmailVerificationToken(ctx context.Context, tok *domain.EmailVerificationToken) error {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	// Invalidate prior unused tokens for this user so only the latest link is active
+	_, err = tx.ExecContext(ctx, `
+		DELETE FROM email_verification_tokens
+		WHERE user_id = ? AND used_at IS NULL
+	`, tok.UserID.String())
+	if err != nil {
+		return err
+	}
+
+	_, err = tx.ExecContext(ctx, `
+		INSERT INTO email_verification_tokens (id, user_id, token_hash, expires_at, used_at, created_at)
+		VALUES (?, ?, ?, ?, ?, ?)
+	`, tok.ID.String(), tok.UserID.String(), tok.TokenHash, tok.ExpiresAt, tok.UsedAt, tok.CreatedAt)
+	if err != nil {
+		return err
+	}
+
+	return tx.Commit()
+}
+
+func (r *SQLiteRepository) ConsumeEmailVerificationToken(ctx context.Context, tokenHash string, now time.Time) (*domain.User, error) {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	var tokID, userIDStr string
+	var expiresAt time.Time
+	err = tx.QueryRowContext(ctx, `
+		SELECT id, user_id, expires_at
+		FROM email_verification_tokens
+		WHERE token_hash = ? AND used_at IS NULL
+	`, tokenHash).Scan(&tokID, &userIDStr, &expiresAt)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, domain.ErrInvalidVerificationToken
+		}
+		return nil, err
+	}
+	if !expiresAt.After(now) {
+		return nil, domain.ErrInvalidVerificationToken
+	}
+
+	res, err := tx.ExecContext(ctx, `
+		UPDATE email_verification_tokens
+		SET used_at = ?
+		WHERE id = ? AND used_at IS NULL
+	`, now, tokID)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := res.RowsAffected()
+	if err != nil || rows != 1 {
+		return nil, domain.ErrInvalidVerificationToken
+	}
+
+	_, err = tx.ExecContext(ctx, `
+		UPDATE users
+		SET email_verified_at = COALESCE(email_verified_at, ?), updated_at = ?
+		WHERE id = ?
+	`, now, now, userIDStr)
+	if err != nil {
+		return nil, err
+	}
+
+	var id, uEmail, name, status string
+	var verifiedAt *time.Time
+	var created, updated time.Time
+	err = tx.QueryRowContext(ctx, `
+		SELECT id, email, name, status, email_verified_at, created_at, updated_at
+		FROM users
+		WHERE id = ?
+	`, userIDStr).Scan(&id, &uEmail, &name, &status, &verifiedAt, &created, &updated)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+
+	pid, _ := uuid.Parse(id)
+	return &domain.User{
+		ID:              pid,
+		Email:           uEmail,
+		Name:            name,
+		Status:          status,
+		EmailVerified:   verifiedAt != nil,
+		EmailVerifiedAt: verifiedAt,
+		CreatedAt:       created,
+		UpdatedAt:       updated,
+	}, nil
 }
 
 func (r *SQLiteRepository) CreateSession(ctx context.Context, s *domain.Session) error {
@@ -357,7 +465,7 @@ func (r *SQLiteRepository) GetSessionByHash(ctx context.Context, sessionHash str
 	row := r.db.QueryRowContext(ctx, `
 		SELECT 
 			s.id, s.user_id, s.workspace_id, wm.role, s.session_hash, s.csrf_secret, s.ip, s.user_agent, s.expires_at, s.created_at,
-			u.id, u.email, u.name, u.status, u.created_at, u.updated_at
+			u.id, u.email, u.name, u.status, u.email_verified_at, u.created_at, u.updated_at
 		FROM user_sessions s
 		JOIN users u ON u.id = s.user_id
 		JOIN workspace_members wm ON wm.workspace_id = s.workspace_id AND wm.user_id = s.user_id
@@ -368,12 +476,13 @@ func (r *SQLiteRepository) GetSessionByHash(ctx context.Context, sessionHash str
 		sID, sUserID, sWsID, roleStr, sHash, csrf, ip, ua string
 		sExpires, sCreated                                time.Time
 		uID, email, name, status                          string
+		uVerifiedAt                                       *time.Time
 		uCreated, uUpdated                                time.Time
 	)
 
 	err := row.Scan(
 		&sID, &sUserID, &sWsID, &roleStr, &sHash, &csrf, &ip, &ua, &sExpires, &sCreated,
-		&uID, &email, &name, &status, &uCreated, &uUpdated,
+		&uID, &email, &name, &status, &uVerifiedAt, &uCreated, &uUpdated,
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -400,12 +509,14 @@ func (r *SQLiteRepository) GetSessionByHash(ctx context.Context, sessionHash str
 	}
 
 	user := &domain.User{
-		ID:        puid,
-		Email:     email,
-		Name:      name,
-		Status:    status,
-		CreatedAt: uCreated,
-		UpdatedAt: uUpdated,
+		ID:              puid,
+		Email:           email,
+		Name:            name,
+		Status:          status,
+		EmailVerified:   uVerifiedAt != nil,
+		EmailVerifiedAt: uVerifiedAt,
+		CreatedAt:       uCreated,
+		UpdatedAt:       uUpdated,
 	}
 
 	return session, user, nil
