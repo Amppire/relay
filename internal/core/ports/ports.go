@@ -2,6 +2,7 @@ package ports
 
 import (
 	"context"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/relay/relay/internal/core/domain"
@@ -43,16 +44,23 @@ type Repository interface {
 	ConsumeSecret(ctx context.Context, resourceID uuid.UUID) (*domain.SecretResource, error)
 	GetResourceByID(ctx context.Context, id uuid.UUID) (*domain.Resource, error)
 	IncrementAccessCount(ctx context.Context, resourceID uuid.UUID) error
+	ConsumeResourceAccess(ctx context.Context, resourceID uuid.UUID) (int64, error)
 	DeleteLink(ctx context.Context, workspaceID, id uuid.UUID) (uuid.UUID, string, error)
+	GetLinkByID(ctx context.Context, workspaceID, id uuid.UUID) (*domain.LinkItem, error)
+	UpdateLink(ctx context.Context, workspaceID, id uuid.UUID, patch domain.LinkPatch) (uuid.UUID, string, error)
 	ListLinks(ctx context.Context, workspaceID uuid.UUID) ([]domain.LinkItem, error)
 
 	// Users & Sessions
 	CreateUser(ctx context.Context, user *domain.User, passwordHash string) error
+	CreateOIDCUser(ctx context.Context, user *domain.User, passwordHash, issuer, subject string) error
 	GetUserByEmail(ctx context.Context, email string) (*domain.User, string, error) // returns user and password_hash
+	GetUserByOIDCIdentity(ctx context.Context, issuer, subject string) (*domain.User, error)
 	GetUserPrimaryWorkspace(ctx context.Context, userID uuid.UUID) (uuid.UUID, domain.Role, error)
 	CreateSession(ctx context.Context, session *domain.Session) error
 	GetSessionByHash(ctx context.Context, sessionHash string) (*domain.Session, *domain.User, error)
 	DeleteSession(ctx context.Context, sessionID uuid.UUID) error
+	CreateEmailVerificationToken(ctx context.Context, token *domain.EmailVerificationToken) error
+	ConsumeEmailVerificationToken(ctx context.Context, tokenHash string, now time.Time) (*domain.User, error)
 
 	// Files
 	CreateFileLink(ctx context.Context, res *domain.Resource, link *domain.ResourceLink, file *domain.FileResource) error
@@ -66,12 +74,13 @@ type Repository interface {
 	// Webhooks
 	CreateWebhook(ctx context.Context, webhook *domain.Webhook) error
 	ListWebhooks(ctx context.Context, workspaceID uuid.UUID) ([]domain.Webhook, error)
+	DeleteWebhook(ctx context.Context, workspaceID, id uuid.UUID) error
 
 	// Policies
 	CreatePolicy(ctx context.Context, policy *domain.Policy) error
 	GetPolicyByID(ctx context.Context, id uuid.UUID) (*domain.Policy, error)
 	ListPolicies(ctx context.Context, workspaceID uuid.UUID) ([]domain.Policy, error)
-	DeletePolicy(ctx context.Context, id uuid.UUID) error
+	DeletePolicy(ctx context.Context, workspaceID, id uuid.UUID) error
 
 	// API Keys
 	CreateAPIKey(ctx context.Context, key *domain.APIKey) error
@@ -85,6 +94,7 @@ type Repository interface {
 
 	// Analytics
 	RecordAnalyticsEvents(ctx context.Context, events []domain.AnalyticsEvent) error
+	GetLinkStats(ctx context.Context, workspaceID, linkID uuid.UUID, recentLimit int) (*domain.LinkStats, error)
 }
 
 type Cache interface {
@@ -93,10 +103,15 @@ type Cache interface {
 	Set(ctx context.Context, key string, val *ResolvedRedirect)
 	SetIfGeneration(ctx context.Context, key string, val *ResolvedRedirect, expectedGen uint64) bool
 	Delete(ctx context.Context, key string)
+	Clear(ctx context.Context)
 }
 
 type AnalyticsBuffer interface {
 	Enqueue(event domain.AnalyticsEvent)
 	Flush(ctx context.Context) error
 	Close() error
+}
+
+type Mailer interface {
+	SendVerificationEmail(ctx context.Context, toEmail, userName, verifyURL string) error
 }

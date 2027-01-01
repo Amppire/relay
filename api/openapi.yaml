@@ -1,0 +1,889 @@
+openapi: 3.1.0
+info:
+  title: Relay API
+  version: 1.1.0
+  description: |
+    REST API for Relay — open-source secure link, paste, zero-knowledge secret, encrypted file, and request portal infrastructure.
+
+    ### Authentication
+    - **Web Session (Browser UI)**: Authenticate via `POST /api/v1/auth/login`, `/register`, or OIDC (`/api/v1/auth/oidc/{provider}/login`). The server sets an `HttpOnly; SameSite=Lax` cookie (`relay_session`) and returns a `csrf_token`. Include `credentials: "include"` and send `X-CSRF-Token: <csrf_token>` on all state-changing requests (`POST`, `PUT`, `PATCH`, `DELETE`).
+    - **API Key (CLI / Automation)**: Send `Authorization: Bearer rly_live_<token>`. CSRF headers are not required when authenticated with a valid API key.
+servers:
+  - url: http://localhost:8080
+    description: Local development server
+security:
+  - cookieAuth: []
+    csrfHeader: []
+  - bearerAuth: []
+
+components:
+  securitySchemes:
+    cookieAuth:
+      type: apiKey
+      in: cookie
+      name: relay_session
+    csrfHeader:
+      type: apiKey
+      in: header
+      name: X-CSRF-Token
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: rly_live_token
+
+  schemas:
+    ErrorResponse:
+      type: object
+      properties:
+        error:
+          type: string
+      required: [error]
+
+    User:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        email: { type: string, format: email }
+        name: { type: string }
+        status: { type: string }
+        email_verified: { type: boolean }
+        email_verified_at: { type: string, format: date-time }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+
+    AuthResponse:
+      type: object
+      properties:
+        user: { $ref: '#/components/schemas/User' }
+        csrf_token: { type: string }
+
+    MeResponse:
+      type: object
+      properties:
+        user: { $ref: '#/components/schemas/User' }
+        workspace_id: { type: string, format: uuid }
+        csrf_token: { type: string }
+        expires_at: { type: string, format: date-time }
+
+    CreateLinkRequest:
+      type: object
+      required: [destination_url]
+      properties:
+        destination_url: { type: string, format: uri }
+        slug: { type: string }
+        hostname: { type: string }
+        redirect_code: { type: integer, enum: [301, 302, 307, 308], default: 302 }
+        policy_id: { type: string, format: uuid }
+        expires_at: { type: string, format: date-time }
+        max_accesses: { type: integer, format: int64 }
+        fallback_url: { type: string, format: uri }
+        preserve_query: { type: boolean, default: false }
+
+    UpdateLinkRequest:
+      type: object
+      properties:
+        destination_url: { type: string, format: uri }
+        enabled: { type: boolean }
+        expires_at: { type: string, format: date-time }
+        clear_expires_at: { type: boolean }
+        max_accesses: { type: integer, format: int64 }
+        clear_max_accesses: { type: boolean }
+
+    CreateLinkResponse:
+      type: object
+      properties:
+        link_id: { type: string, format: uuid }
+        resource_id: { type: string, format: uuid }
+        slug: { type: string }
+        url: { type: string, format: uri }
+        destination_url: { type: string, format: uri }
+        expires_at: { type: string, format: date-time }
+        created_at: { type: string, format: date-time }
+
+    CreateAPIKeyResponse:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        token: { type: string, description: Raw API key secret returned only once }
+        key_prefix: { type: string }
+        scopes:
+          type: array
+          items: { type: string }
+        expires_at: { type: string, format: date-time }
+        created_at: { type: string, format: date-time }
+
+    CreatePasteRequest:
+      type: object
+      required: [content]
+      properties:
+        content: { type: string }
+        format: { type: string, enum: [plaintext, markdown, code] }
+        language: { type: string }
+        title: { type: string }
+        slug: { type: string }
+        hostname: { type: string }
+        expires_at: { type: string, format: date-time }
+        max_accesses: { type: integer, format: int64 }
+        line_numbers: { type: boolean }
+        raw_enabled: { type: boolean }
+
+    CreatePasteResponse:
+      type: object
+      properties:
+        link_id: { type: string, format: uuid }
+        resource_id: { type: string, format: uuid }
+        slug: { type: string }
+        url: { type: string, format: uri }
+        raw_url: { type: string, format: uri }
+        format: { type: string }
+        language: { type: string }
+        expires_at: { type: string, format: date-time }
+        created_at: { type: string, format: date-time }
+
+    CreateSecretRequest:
+      type: object
+      required: [ciphertext, nonce]
+      properties:
+        ciphertext: { type: string, format: byte }
+        nonce: { type: string, format: byte }
+        cipher: { type: string }
+        cipher_version: { type: integer }
+        wrapped_dek: { type: string, format: byte }
+        salt: { type: string, format: byte }
+        kdf_params: { type: string }
+        encrypted_metadata: { type: string, format: byte }
+        destroy_after_read: { type: boolean }
+        title: { type: string }
+        slug: { type: string }
+        hostname: { type: string }
+        expires_at: { type: string, format: date-time }
+
+    CreateSecretResponse:
+      type: object
+      properties:
+        link_id: { type: string, format: uuid }
+        resource_id: { type: string, format: uuid }
+        slug: { type: string }
+        url: { type: string, format: uri }
+        expires_at: { type: string, format: date-time }
+        created_at: { type: string, format: date-time }
+
+    SecretPayloadResponse:
+      type: object
+      properties:
+        resource_id: { type: string, format: uuid }
+        ciphertext: { type: string, format: byte }
+        cipher: { type: string }
+        cipher_version: { type: integer }
+        nonce: { type: string, format: byte }
+        wrapped_dek: { type: string, format: byte }
+        salt: { type: string, format: byte }
+        kdf_params: { type: string }
+        encrypted_metadata: { type: string, format: byte }
+        destroy_after_read: { type: boolean }
+        consumed_at: { type: string, format: date-time }
+
+    UploadFileResponse:
+      type: object
+      properties:
+        link_id: { type: string, format: uuid }
+        slug: { type: string }
+        url: { type: string, format: uri }
+        filename: { type: string }
+
+    CreateRequestPortalInput:
+      type: object
+      required: [public_key]
+      properties:
+        public_key: { type: string }
+        title: { type: string }
+        slug: { type: string }
+        expires_at: { type: string, format: date-time }
+
+    CreateRequestPortalResponse:
+      type: object
+      properties:
+        url: { type: string, format: uri }
+
+    FulfillRequestInput:
+      type: object
+      required: [payload, encrypted_key, nonce]
+      properties:
+        payload: { type: string, format: byte }
+        encrypted_key: { type: string, format: byte }
+        nonce: { type: string, format: byte }
+
+    LinkItem:
+      type: object
+      properties:
+        link_id: { type: string, format: uuid }
+        resource_id: { type: string, format: uuid }
+        slug: { type: string }
+        type: { type: string, enum: [redirect, paste, secret, file, request] }
+        destination_url: { type: string, format: uri }
+        enabled: { type: boolean }
+        access_count: { type: integer, format: int64 }
+        max_accesses: { type: integer, format: int64, nullable: true }
+        expires_at: { type: string, format: date-time, nullable: true }
+        created_at: { type: string, format: date-time }
+
+    CountBucket:
+      type: object
+      properties:
+        key: { type: string }
+        count: { type: integer, format: int64 }
+
+    AnalyticsEvent:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        link_id: { type: string, format: uuid }
+        resource_id: { type: string, format: uuid }
+        timestamp: { type: string, format: date-time }
+        ip: { type: string }
+        user_agent: { type: string }
+        referer: { type: string }
+        country: { type: string }
+        device: { type: string }
+        browser: { type: string }
+        response_time_ms: { type: integer, format: int64 }
+
+    LinkStats:
+      type: object
+      properties:
+        link_id: { type: string, format: uuid }
+        total_clicks: { type: integer, format: int64 }
+        top_referers:
+          type: array
+          items: { $ref: '#/components/schemas/CountBucket' }
+        by_device:
+          type: array
+          items: { $ref: '#/components/schemas/CountBucket' }
+        by_browser:
+          type: array
+          items: { $ref: '#/components/schemas/CountBucket' }
+        recent_events:
+          type: array
+          items: { $ref: '#/components/schemas/AnalyticsEvent' }
+
+    APIKey:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        workspace_id: { type: string, format: uuid }
+        name: { type: string }
+        key_prefix: { type: string }
+        scopes:
+          type: array
+          items: { type: string }
+        expires_at: { type: string, format: date-time, nullable: true }
+        last_used_at: { type: string, format: date-time, nullable: true }
+        created_at: { type: string, format: date-time }
+        revoked_at: { type: string, format: date-time, nullable: true }
+
+    Policy:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        workspace_id: { type: string, format: uuid }
+        name: { type: string }
+        description: { type: string }
+        version: { type: integer }
+        rules: { type: object }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+
+    Webhook:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        workspace_id: { type: string, format: uuid }
+        url: { type: string, format: uri }
+        events:
+          type: array
+          items: { type: string }
+        active: { type: boolean }
+        created_at: { type: string, format: date-time }
+
+paths:
+  /health/live:
+    get:
+      summary: Liveness probe
+      security: []
+      responses:
+        '200': { description: Live }
+  /health/ready:
+    get:
+      summary: Readiness probe
+      security: []
+      responses:
+        '200': { description: Ready }
+
+  /api/v1/auth/register:
+    post:
+      summary: Register a new user account
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email: { type: string, format: email }
+                password: { type: string, minLength: 8, maxLength: 72 }
+                name: { type: string }
+      responses:
+        '201':
+          description: Account created and session cookie issued
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuthResponse' }
+        '400':
+          description: Validation error
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+
+  /api/v1/auth/login:
+    post:
+      summary: Authenticate with email and password
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email: { type: string, format: email }
+                password: { type: string }
+      responses:
+        '200':
+          description: Authenticated and session cookie issued
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuthResponse' }
+        '401':
+          description: Invalid credentials
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+
+  /api/v1/auth/logout:
+    post:
+      summary: Revoke current session and clear cookie
+      responses:
+        '200': { description: Logged out }
+
+  /api/v1/auth/me:
+    get:
+      summary: Get current authenticated user and CSRF token
+      security:
+        - cookieAuth: []
+      responses:
+        '200':
+          description: Session details
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MeResponse' }
+        '401': { description: Unauthorized }
+
+  /api/v1/auth/verify-email:
+    get:
+      summary: Verify a user email address via query token link
+      security: []
+      parameters:
+        - name: token
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Email verified
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string }
+                  user: { $ref: '#/components/schemas/User' }
+        '302':
+          description: Redirect when RELAY_EMAIL_VERIFY_REDIRECT_URL is configured
+          headers:
+            Location:
+              description: Target redirect URL
+              schema: { type: string, format: uri }
+        '400': { description: Invalid or expired verification token }
+    post:
+      summary: Verify a user email address with a one-time token
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token]
+              properties:
+                token: { type: string }
+      responses:
+        '200':
+          description: Email verified
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string }
+                  user: { $ref: '#/components/schemas/User' }
+        '400': { description: Invalid or expired verification token }
+
+  /api/v1/auth/resend-verification:
+    post:
+      summary: Resend email verification link
+      security:
+        - cookieAuth: []
+          csrfHeader: []
+        - {}
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                email: { type: string, format: email }
+      responses:
+        '200':
+          description: Verification email queued if account exists and is unverified
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string }
+
+  /api/v1/auth/oidc/providers:
+    get:
+      summary: List enabled OIDC/SSO identity providers
+      security: []
+      responses:
+        '200':
+          description: Enabled OIDC provider names
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  providers:
+                    type: array
+                    items: { type: string }
+
+  /api/v1/auth/oidc/{provider}/login:
+    get:
+      summary: Initiate OIDC Authorization Code + PKCE login redirect
+      security: []
+      parameters:
+        - name: provider
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '302': { description: Redirect to identity provider authorization endpoint }
+
+  /api/v1/auth/oidc/{provider}/callback:
+    get:
+      summary: Handle OIDC callback, provision user, and issue session cookie
+      security: []
+      parameters:
+        - name: provider
+          in: path
+          required: true
+          schema: { type: string }
+        - name: code
+          in: query
+          required: true
+          schema: { type: string }
+        - name: state
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Authenticated JSON response when RELAY_OIDC_REDIRECT_URL is not configured
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuthResponse' }
+        '302':
+          description: Redirect to post-login UI URL when RELAY_OIDC_REDIRECT_URL is configured
+          headers:
+            Location:
+              description: Target redirect URL
+              schema: { type: string, format: uri }
+        '409':
+          description: Unlinked local account with matching email already exists
+
+  /api/v1/links:
+    get:
+      summary: List all links in the active workspace
+      responses:
+        '200':
+          description: Workspace links
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/LinkItem' }
+    post:
+      summary: Create a short redirect link
+      security:
+        - cookieAuth: []
+          csrfHeader: []
+        - bearerAuth: []
+        - {}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateLinkRequest' }
+      responses:
+        '201':
+          description: Link created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CreateLinkResponse' }
+
+  /api/v1/links/{id}:
+    get:
+      summary: Get link details by ID
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Link item
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LinkItem' }
+        '404': { description: Not found }
+    patch:
+      summary: Update link destination, enabled state, expiry, or max accesses
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UpdateLinkRequest' }
+      responses:
+        '200':
+          description: Updated link item
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LinkItem' }
+    delete:
+      summary: Delete a link
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '204': { description: Deleted }
+
+  /api/v1/links/{id}/stats:
+    get:
+      summary: Get click analytics and recent events for a link
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Link analytics summary
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LinkStats' }
+
+  /api/v1/api-keys:
+    get:
+      summary: List workspace API keys
+      responses:
+        '200':
+          description: API keys
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  api_keys:
+                    type: array
+                    items: { $ref: '#/components/schemas/APIKey' }
+    post:
+      summary: Create a scoped API key
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string }
+                scopes:
+                  type: array
+                  items: { type: string }
+                expires_at: { type: string, format: date-time }
+      responses:
+        '201':
+          description: API key created (raw token returned once)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CreateAPIKeyResponse' }
+
+  /api/v1/api-keys/{id}:
+    delete:
+      summary: Revoke an API key
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '204': { description: Revoked }
+
+  /api/v1/policies:
+    get:
+      summary: List workspace access policies
+      responses:
+        '200':
+          description: Policies
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  policies:
+                    type: array
+                    items: { $ref: '#/components/schemas/Policy' }
+    post:
+      summary: Create a structured access policy
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, rules]
+              properties:
+                name: { type: string }
+                description: { type: string }
+                rules: { type: object }
+      responses:
+        '201':
+          description: Policy created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Policy' }
+
+  /api/v1/policies/{id}:
+    delete:
+      summary: Delete a workspace policy
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '204': { description: Deleted }
+
+  /api/v1/webhooks:
+    get:
+      summary: List workspace webhooks
+      responses:
+        '200':
+          description: Webhooks
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  webhooks:
+                    type: array
+                    items: { $ref: '#/components/schemas/Webhook' }
+    post:
+      summary: Register a signed webhook endpoint
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [url, events]
+              properties:
+                url: { type: string, format: uri }
+                secret: { type: string }
+                events:
+                  type: array
+                  items: { type: string }
+      responses:
+        '201':
+          description: Webhook registered
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Webhook' }
+
+  /api/v1/webhooks/{id}:
+    delete:
+      summary: Delete a workspace webhook
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '204': { description: Deleted }
+
+  /api/v1/audit:
+    get:
+      summary: List workspace audit events
+      responses:
+        '200': { description: Audit log entries }
+
+  /api/v1/pastes:
+    post:
+      summary: Create a paste resource
+      security:
+        - cookieAuth: []
+          csrfHeader: []
+        - bearerAuth: []
+        - {}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreatePasteRequest' }
+      responses:
+        '201':
+          description: Paste created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CreatePasteResponse' }
+
+  /api/v1/secrets:
+    post:
+      summary: Store a client-side encrypted zero-knowledge secret
+      security:
+        - cookieAuth: []
+          csrfHeader: []
+        - bearerAuth: []
+        - {}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateSecretRequest' }
+      responses:
+        '201':
+          description: Secret stored
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CreateSecretResponse' }
+
+  /api/v1/secrets/{slug}:
+    get:
+      summary: Fetch and optionally burn a secret ciphertext payload
+      security: []
+      parameters:
+        - name: slug
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Ciphertext payload
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SecretPayloadResponse' }
+        '410': { description: Secret already consumed }
+
+  /api/v1/files:
+    post:
+      summary: Upload an encrypted file stream
+      security:
+        - cookieAuth: []
+          csrfHeader: []
+        - bearerAuth: []
+        - {}
+      parameters:
+        - name: X-Relay-Filename
+          in: header
+          required: false
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+      responses:
+        '201':
+          description: File uploaded
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/UploadFileResponse' }
+
+  /api/v1/requests:
+    post:
+      summary: Create an asymmetric encrypted request portal
+      security:
+        - cookieAuth: []
+          csrfHeader: []
+        - bearerAuth: []
+        - {}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateRequestPortalInput' }
+      responses:
+        '201':
+          description: Request portal created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CreateRequestPortalResponse' }
+
+  /api/v1/requests/{slug}/fulfill:
+    post:
+      summary: Submit encrypted payload to a request portal
+      security: []
+      parameters:
+        - name: slug
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/FulfillRequestInput' }
+      responses:
+        '200':
+          description: Request fulfilled
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string }

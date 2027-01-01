@@ -19,3 +19,17 @@ type AnalyticsEvent struct {
 	Browser        string    `json:"browser,omitempty"`
 	ResponseTimeMs int64     `json:"response_time_ms"`
 }
+
+type CountBucket struct {
+	Key   string `json:"key"`
+	Count int64  `json:"count"`
+}
+
+type LinkStats struct {
+	LinkID       uuid.UUID        `json:"link_id"`
+	TotalClicks  int64            `json:"total_clicks"`
+	TopReferers  []CountBucket    `json:"top_referers"`
+	ByDevice     []CountBucket    `json:"by_device"`
+	ByBrowser    []CountBucket    `json:"by_browser"`
+	RecentEvents []AnalyticsEvent `json:"recent_events"`
+}

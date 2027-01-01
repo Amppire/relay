@@ -76,6 +76,14 @@ func (d *WebhookDispatcher) RegisterWebhook(ctx context.Context, req CreateWebho
 	return wh, nil
 }
 
+func (d *WebhookDispatcher) ListWebhooks(ctx context.Context, workspaceID uuid.UUID) ([]domain.Webhook, error) {
+	return d.repo.ListWebhooks(ctx, workspaceID)
+}
+
+func (d *WebhookDispatcher) DeleteWebhook(ctx context.Context, workspaceID, id uuid.UUID) error {
+	return d.repo.DeleteWebhook(ctx, workspaceID, id)
+}
+
 // DispatchEvent asynchronously fires signed webhooks matching the event
 func (d *WebhookDispatcher) DispatchEvent(workspaceID uuid.UUID, eventName string, payload any) {
 	go func() {
