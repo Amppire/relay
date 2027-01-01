@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"mime"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -776,8 +777,9 @@ func (h *APIHandler) Register(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"user":       user,
-		"csrf_token": csrfToken,
+		"user":                        user,
+		"csrf_token":                  csrfToken,
+		"email_verification_required": h.sessionService.RequireEmailVerification(),
 	})
 }
 
@@ -804,6 +806,11 @@ func (h *APIHandler) Login(w http.ResponseWriter, r *http.Request) {
 			_ = json.NewEncoder(w).Encode(map[string]string{"error": "invalid email or password"})
 			return
 		}
+		if errors.Is(err, domain.ErrEmailNotVerified) {
+			w.WriteHeader(http.StatusForbidden)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "email address not verified"})
+			return
+		}
 		slog.Error("user login failed", "err", err)
 		w.WriteHeader(http.StatusInternalServerError)
 		_ = json.NewEncoder(w).Encode(map[string]string{"error": "authentication failed"})
@@ -817,6 +824,97 @@ func (h *APIHandler) Login(w http.ResponseWriter, r *http.Request) {
 		"user":       user,
 		"csrf_token": sess.CSRFToken,
 	})
+}
+
+// GET /api/v1/auth/verify-email?token=... or POST /api/v1/auth/verify-email
+func (h *APIHandler) VerifyEmail(w http.ResponseWriter, r *http.Request) {
+	var token string
+	if r.Method == http.MethodGet {
+		token = strings.TrimSpace(r.URL.Query().Get("token"))
+	} else {
+		if !isJSONContentType(r) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnsupportedMediaType)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "content-type must be application/json"})
+			return
+		}
+		var req struct {
+			Token string `json:"token"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, `{"error":"invalid json body"}`, http.StatusBadRequest)
+			return
+		}
+		token = strings.TrimSpace(req.Token)
+	}
+
+	user, err := h.sessionService.VerifyEmail(r.Context(), token)
+	if err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		if errors.Is(err, domain.ErrInvalidVerificationToken) {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "invalid or expired verification token"})
+			return
+		}
+		slog.Error("email verification failed", "err", err)
+		w.WriteHeader(http.StatusInternalServerError)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "verification failed"})
+		return
+	}
+
+	if r.Method == http.MethodGet {
+		if redirectTo := strings.TrimSpace(os.Getenv("RELAY_EMAIL_VERIFY_REDIRECT_URL")); redirectTo != "" {
+			http.Redirect(w, r, redirectTo, http.StatusFound)
+			return
+		}
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"status": "verified",
+		"user":   user,
+	})
+}
+
+// POST /api/v1/auth/resend-verification
+func (h *APIHandler) ResendVerification(w http.ResponseWriter, r *http.Request) {
+	if !isJSONContentType(r) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnsupportedMediaType)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "content-type must be application/json"})
+		return
+	}
+
+	var req struct {
+		Email string `json:"email"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		http.Error(w, `{"error":"invalid json body"}`, http.StatusBadRequest)
+		return
+	}
+
+	email := strings.TrimSpace(req.Email)
+	if email == "" {
+		if user := middleware.GetUserFromContext(r.Context()); user != nil {
+			email = user.Email
+		}
+	}
+
+	if err := h.sessionService.ResendVerificationEmail(r.Context(), email); err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		if errors.Is(err, domain.ErrValidation) {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "invalid email address"})
+			return
+		}
+		slog.Error("resend verification failed", "err", err)
+		w.WriteHeader(http.StatusInternalServerError)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "failed to resend verification email"})
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]string{"status": "verification_sent"})
 }
 
 // POST /api/v1/auth/logout

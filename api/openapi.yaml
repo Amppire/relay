@@ -46,6 +46,8 @@ components:
         email: { type: string, format: email }
         name: { type: string }
         status: { type: string }
+        email_verified: { type: boolean }
+        email_verified_at: { type: string, format: date-time }
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
 
@@ -389,6 +391,81 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/MeResponse' }
         '401': { description: Unauthorized }
+
+  /api/v1/auth/verify-email:
+    get:
+      summary: Verify a user email address via query token link
+      security: []
+      parameters:
+        - name: token
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Email verified
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string }
+                  user: { $ref: '#/components/schemas/User' }
+        '302':
+          description: Redirect when RELAY_EMAIL_VERIFY_REDIRECT_URL is configured
+          headers:
+            Location:
+              description: Target redirect URL
+              schema: { type: string, format: uri }
+        '400': { description: Invalid or expired verification token }
+    post:
+      summary: Verify a user email address with a one-time token
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token]
+              properties:
+                token: { type: string }
+      responses:
+        '200':
+          description: Email verified
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string }
+                  user: { $ref: '#/components/schemas/User' }
+        '400': { description: Invalid or expired verification token }
+
+  /api/v1/auth/resend-verification:
+    post:
+      summary: Resend email verification link
+      security:
+        - cookieAuth: []
+          csrfHeader: []
+        - {}
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                email: { type: string, format: email }
+      responses:
+        '200':
+          description: Verification email queued if account exists and is unverified
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string }
 
   /api/v1/auth/oidc/providers:
     get:

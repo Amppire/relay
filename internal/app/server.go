@@ -20,6 +20,7 @@ import (
 	"github.com/relay/relay/internal/platform/analytics"
 	"github.com/relay/relay/internal/platform/cache"
 	"github.com/relay/relay/internal/platform/db"
+	"github.com/relay/relay/internal/platform/mailer"
 	"github.com/relay/relay/internal/platform/security"
 	"github.com/relay/relay/internal/platform/storage"
 	"github.com/relay/relay/internal/platform/telemetry"
@@ -62,6 +63,10 @@ func RunServer(cfg Config) error {
 	authService := services.NewAuthService(repo)
 	auditService := services.NewAuditService(repo)
 	sessionService := services.NewSessionService(repo)
+	sessionService.SetMailer(mailer.NewMailerFromEnv(logger), cfg.DefaultBaseURL)
+	if v := strings.ToLower(strings.TrimSpace(os.Getenv("RELAY_REQUIRE_EMAIL_VERIFICATION"))); v == "true" || v == "1" {
+		sessionService.SetRequireEmailVerification(true)
+	}
 
 	objectStore, err := storage.NewObjectStoreFromEnv("data/storage")
 	if err != nil {
@@ -108,6 +113,9 @@ func RunServer(cfg Config) error {
 		r.With(loginLimiter.Middleware).Post("/auth/login", apiHandler.Login)
 		r.Post("/auth/logout", apiHandler.Logout)
 		r.Get("/auth/me", apiHandler.Me)
+		r.With(loginLimiter.Middleware).Get("/auth/verify-email", apiHandler.VerifyEmail)
+		r.With(loginLimiter.Middleware).Post("/auth/verify-email", apiHandler.VerifyEmail)
+		r.With(registerLimiter.Middleware).Post("/auth/resend-verification", apiHandler.ResendVerification)
 
 		// OIDC / SSO endpoints
 		r.Get("/auth/oidc/providers", apiHandler.ListOIDCProviders)
