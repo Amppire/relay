@@ -1,11 +1,11 @@
 package storage
 
 import (
-	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -16,19 +16,35 @@ import (
 	"time"
 )
 
+var (
+	ErrObjectTooLarge = errors.New("object exceeds maximum allowed upload size")
+)
+
+const (
+	defaultMaxObjectSize        int64 = 100 << 20 // 100 MiB
+	defaultMaxConcurrentUploads int   = 16
+	emptyPayloadSHA256                = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+)
+
 // S3Config configures an S3-compatible object store (AWS S3, Cloudflare R2, MinIO, etc.).
 type S3Config struct {
-	Endpoint  string // e.g. "https://s3.us-east-1.amazonaws.com" or "http://localhost:9000"
-	Bucket    string
-	Region    string
-	AccessKey string
-	SecretKey string
+	Endpoint             string // e.g. "https://s3.us-east-1.amazonaws.com" or "http://localhost:9000"
+	Bucket               string
+	Region               string
+	AccessKey            string
+	SecretKey            string
+	MaxObjectSize        int64 // Max bytes per PutObject (defaults to 100 MiB)
+	MaxConcurrentUploads int   // Max concurrent PutObject streams (defaults to 16)
 }
 
 // S3Store implements ObjectStore using AWS Signature Version 4 over net/http.
 type S3Store struct {
-	cfg    S3Config
-	client *http.Client
+	cfg           S3Config
+	origin        string
+	endpointPath  string
+	maxObjectSize int64
+	uploadSem     chan struct{}
+	client        *http.Client
 }
 
 func NewS3Store(cfg S3Config) (*S3Store, error) {
@@ -41,11 +57,32 @@ func NewS3Store(cfg S3Config) (*S3Store, error) {
 	if cfg.Region == "" {
 		cfg.Region = "us-east-1"
 	}
-	cfg.Endpoint = strings.TrimRight(cfg.Endpoint, "/")
+	u, err := url.Parse(strings.TrimRight(cfg.Endpoint, "/"))
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return nil, fmt.Errorf("invalid s3 endpoint %q", cfg.Endpoint)
+	}
+
+	maxSize := cfg.MaxObjectSize
+	if maxSize <= 0 {
+		maxSize = defaultMaxObjectSize
+	}
+	maxConc := cfg.MaxConcurrentUploads
+	if maxConc <= 0 {
+		maxConc = defaultMaxConcurrentUploads
+	}
+
+	origin := fmt.Sprintf("%s://%s", u.Scheme, u.Host)
+	endpointPath := strings.TrimRight(u.Path, "/")
+	cfg.Endpoint = origin + endpointPath
+
 	return &S3Store{
-		cfg: cfg,
+		cfg:           cfg,
+		origin:        origin,
+		endpointPath:  endpointPath,
+		maxObjectSize: maxSize,
+		uploadSem:     make(chan struct{}, maxConc),
 		client: &http.Client{
-			Timeout: 30 * time.Second,
+			Timeout: 60 * time.Second,
 		},
 	}, nil
 }
@@ -70,29 +107,57 @@ func (s *S3Store) objectURL(key string) (string, string, error) {
 	if strings.Contains(key, "..") || clean == "/" {
 		return "", "", ErrPathTraversal
 	}
-	canonicalURI := "/" + s.cfg.Bucket + clean
-	return s.cfg.Endpoint + canonicalURI, canonicalURI, nil
+	canonicalURI := s.endpointPath + "/" + s.cfg.Bucket + clean
+	return s.origin + canonicalURI, canonicalURI, nil
 }
 
+// PutObject streams the upload to a temporary staging file with bounded size and concurrency
+// so large or concurrent uploads never buffer full payloads in RAM, then streams the staged file to S3.
 func (s *S3Store) PutObject(ctx context.Context, key string, r io.Reader) error {
 	targetURL, canonicalURI, err := s.objectURL(key)
 	if err != nil {
 		return err
 	}
 
-	payload, err := io.ReadAll(r)
-	if err != nil {
-		return fmt.Errorf("read object payload: %w", err)
+	select {
+	case s.uploadSem <- struct{}{}:
+		defer func() { <-s.uploadSem }()
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, targetURL, bytes.NewReader(payload))
+	tmpFile, err := os.CreateTemp("", "relay-s3-upload-*")
+	if err != nil {
+		return fmt.Errorf("create staging file: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	defer func() {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+	}()
+
+	hasher := sha256.New()
+	written, err := io.Copy(io.MultiWriter(tmpFile, hasher), io.LimitReader(r, s.maxObjectSize+1))
+	if err != nil {
+		return fmt.Errorf("stage object payload: %w", err)
+	}
+	if written > s.maxObjectSize {
+		return fmt.Errorf("%w: limit is %d bytes", ErrObjectTooLarge, s.maxObjectSize)
+	}
+
+	if _, err := tmpFile.Seek(0, io.SeekStart); err != nil {
+		return fmt.Errorf("rewind staging file: %w", err)
+	}
+
+	payloadHash := hex.EncodeToString(hasher.Sum(nil))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, targetURL, tmpFile)
 	if err != nil {
 		return err
 	}
-	req.ContentLength = int64(len(payload))
+	req.ContentLength = written
 	req.Header.Set("Content-Type", "application/octet-stream")
 
-	s.signRequest(req, canonicalURI, payload, time.Now().UTC())
+	s.signRequest(req, canonicalURI, payloadHash, time.Now().UTC())
 
 	resp, err := s.client.Do(req)
 	if err != nil {
@@ -118,7 +183,7 @@ func (s *S3Store) GetObject(ctx context.Context, key string) (io.ReadCloser, err
 		return nil, err
 	}
 
-	s.signRequest(req, canonicalURI, nil, time.Now().UTC())
+	s.signRequest(req, canonicalURI, emptyPayloadSHA256, time.Now().UTC())
 
 	resp, err := s.client.Do(req)
 	if err != nil {
@@ -143,7 +208,7 @@ func (s *S3Store) DeleteObject(ctx context.Context, key string) error {
 		return err
 	}
 
-	s.signRequest(req, canonicalURI, nil, time.Now().UTC())
+	s.signRequest(req, canonicalURI, emptyPayloadSHA256, time.Now().UTC())
 
 	resp, err := s.client.Do(req)
 	if err != nil {
@@ -159,12 +224,9 @@ func (s *S3Store) DeleteObject(ctx context.Context, key string) error {
 }
 
 // signRequest signs req using AWS Signature Version 4 (AWS4-HMAC-SHA256).
-func (s *S3Store) signRequest(req *http.Request, canonicalURI string, payload []byte, now time.Time) {
+func (s *S3Store) signRequest(req *http.Request, canonicalURI string, payloadHash string, now time.Time) {
 	amzDate := now.Format("20060102T150405Z")
 	dateStamp := now.Format("20060102")
-
-	payloadSum := sha256.Sum256(payload)
-	payloadHash := hex.EncodeToString(payloadSum[:])
 
 	host := req.URL.Host
 	req.Header.Set("Host", host)

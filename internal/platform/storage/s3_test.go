@@ -2,12 +2,14 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestS3StorePutGetDeleteAndSigning(t *testing.T) {
@@ -93,5 +95,75 @@ func TestS3StorePutGetDeleteAndSigning(t *testing.T) {
 
 	if _, err := store.GetObject(ctx, "files/ws1/obj1.enc"); err == nil {
 		t.Fatalf("expected error after deleting object")
+	}
+}
+
+func TestS3SigV4TestVector(t *testing.T) {
+	store, err := NewS3Store(S3Config{
+		Endpoint:  "https://examplebucket.s3.amazonaws.com",
+		Bucket:    "examplebucket",
+		Region:    "us-east-1",
+		AccessKey: "AKIAIOSFODNN7EXAMPLE",
+		SecretKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+	})
+	if err != nil {
+		t.Fatalf("NewS3Store: %v", err)
+	}
+
+	req, err := http.NewRequest(http.MethodGet, "https://examplebucket.s3.amazonaws.com/test.txt", nil)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	fixedTime := time.Date(2013, 5, 24, 0, 0, 0, 0, time.UTC)
+	store.signRequest(req, "/test.txt", emptyPayloadSHA256, fixedTime)
+
+	wantAuth := "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=df548e2ce037944d03f3e68682813b093763996d597cf890ca3d9037fd231eb4"
+	if got := req.Header.Get("Authorization"); got != wantAuth {
+		t.Fatalf("SigV4 Authorization mismatch:\ngot:  %s\nwant: %s", got, wantAuth)
+	}
+}
+
+func TestS3EndpointPathPrefixAndSizeLimit(t *testing.T) {
+	var seenPath string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenPath = r.URL.Path
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	store, err := NewS3Store(S3Config{
+		Endpoint:      srv.URL + "/s3",
+		Bucket:        "relay-files",
+		Region:        "us-east-1",
+		AccessKey:     "AKIA_TEST",
+		SecretKey:     "SECRET_TEST",
+		MaxObjectSize: 8,
+	})
+	if err != nil {
+		t.Fatalf("NewS3Store: %v", err)
+	}
+
+	targetURL, canonicalURI, err := store.objectURL("files/a.bin")
+	if err != nil {
+		t.Fatalf("objectURL: %v", err)
+	}
+	if canonicalURI != "/s3/relay-files/files/a.bin" {
+		t.Fatalf("expected canonicalURI with /s3 prefix, got %q", canonicalURI)
+	}
+	if !strings.HasSuffix(targetURL, "/s3/relay-files/files/a.bin") {
+		t.Fatalf("unexpected targetURL %q", targetURL)
+	}
+
+	ctx := context.Background()
+	if err := store.PutObject(ctx, "files/small.bin", strings.NewReader("12345678")); err != nil {
+		t.Fatalf("expected 8-byte upload to succeed, got %v", err)
+	}
+	if seenPath != "/s3/relay-files/files/small.bin" {
+		t.Fatalf("expected server path /s3/relay-files/files/small.bin, got %q", seenPath)
+	}
+
+	err = store.PutObject(ctx, "files/too-big.bin", strings.NewReader("123456789"))
+	if !errors.Is(err, ErrObjectTooLarge) {
+		t.Fatalf("expected ErrObjectTooLarge for 9-byte upload, got %v", err)
 	}
 }
