@@ -11,12 +11,14 @@ import (
 )
 
 var (
-	ErrInvalidSession     = errors.New("invalid or expired session")
-	ErrInvalidPassword    = errors.New("invalid email or password")
-	ErrCSRFMismatch       = errors.New("invalid or missing CSRF token")
-	ErrValidation         = errors.New("validation error")
-	ErrRegistrationFailed = errors.New("registration failed")
-	ErrOIDCEmailCollision = errors.New("an unlinked local account with this email already exists")
+	ErrInvalidSession           = errors.New("invalid or expired session")
+	ErrInvalidPassword          = errors.New("invalid email or password")
+	ErrCSRFMismatch             = errors.New("invalid or missing CSRF token")
+	ErrValidation               = errors.New("validation error")
+	ErrRegistrationFailed       = errors.New("registration failed")
+	ErrOIDCEmailCollision       = errors.New("an unlinked local account with this email already exists")
+	ErrEmailNotVerified         = errors.New("email address not verified")
+	ErrInvalidVerificationToken = errors.New("invalid or expired verification token")
 )
 
 type Session struct {

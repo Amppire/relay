@@ -2,6 +2,7 @@ package ports
 
 import (
 	"context"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/relay/relay/internal/core/domain"
@@ -58,6 +59,8 @@ type Repository interface {
 	CreateSession(ctx context.Context, session *domain.Session) error
 	GetSessionByHash(ctx context.Context, sessionHash string) (*domain.Session, *domain.User, error)
 	DeleteSession(ctx context.Context, sessionID uuid.UUID) error
+	CreateEmailVerificationToken(ctx context.Context, token *domain.EmailVerificationToken) error
+	ConsumeEmailVerificationToken(ctx context.Context, tokenHash string, now time.Time) (*domain.User, error)
 
 	// Files
 	CreateFileLink(ctx context.Context, res *domain.Resource, link *domain.ResourceLink, file *domain.FileResource) error
@@ -107,4 +110,8 @@ type AnalyticsBuffer interface {
 	Enqueue(event domain.AnalyticsEvent)
 	Flush(ctx context.Context) error
 	Close() error
+}
+
+type Mailer interface {
+	SendVerificationEmail(ctx context.Context, toEmail, userName, verifyURL string) error
 }
