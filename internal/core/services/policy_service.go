@@ -97,6 +97,23 @@ func (s *PolicyService) ListPolicies(ctx context.Context, workspaceID uuid.UUID)
 	return s.repo.ListPolicies(ctx, workspaceID)
 }
 
+func (s *PolicyService) DeletePolicy(ctx context.Context, workspaceID, id uuid.UUID, actorID *uuid.UUID) error {
+	if err := s.repo.DeletePolicy(ctx, workspaceID, id); err != nil {
+		return err
+	}
+	_ = s.repo.RecordAuditEvent(ctx, &domain.AuditEvent{
+		ID:          uuid.New(),
+		WorkspaceID: workspaceID,
+		ActorID:     actorID,
+		ActorType:   "user",
+		Action:      "policy.delete",
+		ResourceID:  &id,
+		Metadata:    map[string]any{"policy_id": id.String()},
+		CreatedAt:   time.Now().UTC(),
+	})
+	return nil
+}
+
 // EvaluateAccess evaluates an access attempt against a resource's policy
 func (s *PolicyService) EvaluateAccess(ctx context.Context, resource *domain.Resource, evalCtx domain.EvaluationContext) (bool, string, error) {
 	if resource.PolicyID == nil {

@@ -101,6 +101,53 @@ func (s *SessionService) Login(ctx context.Context, email, password, ip, userAge
 		return nil, "", nil, domain.ErrInvalidPassword
 	}
 
+	return s.issueSessionForUser(ctx, user, ip, userAgent)
+}
+
+// IssueSessionForOIDC looks up or provisions an SSO user and creates a new Relay session.
+func (s *SessionService) IssueSessionForOIDC(ctx context.Context, email, name, ip, userAgent string) (*domain.Session, string, *domain.User, error) {
+	email = strings.TrimSpace(strings.ToLower(email))
+	if _, err := mail.ParseAddress(email); err != nil {
+		return nil, "", nil, fmt.Errorf("%w: invalid oidc email", domain.ErrValidation)
+	}
+
+	user, _, err := s.repo.GetUserByEmail(ctx, email)
+	if err != nil {
+		if !errors.Is(err, domain.ErrNotFound) {
+			return nil, "", nil, err
+		}
+
+		// Provision new SSO user with an unusable random password hash
+		if strings.TrimSpace(name) == "" {
+			name = strings.Split(email, "@")[0]
+		}
+		randomSecret, err := domain.GenerateSecureToken(32)
+		if err != nil {
+			return nil, "", nil, fmt.Errorf("sso credential entropy: %w", err)
+		}
+		hashed, err := bcrypt.GenerateFromPassword([]byte(randomSecret), bcrypt.DefaultCost)
+		if err != nil {
+			return nil, "", nil, fmt.Errorf("hash sso credential: %w", err)
+		}
+
+		now := time.Now().UTC()
+		user = &domain.User{
+			ID:        uuid.New(),
+			Email:     email,
+			Name:      strings.TrimSpace(name),
+			Status:    "active",
+			CreatedAt: now,
+			UpdatedAt: now,
+		}
+		if err := s.repo.CreateUser(ctx, user, string(hashed)); err != nil {
+			return nil, "", nil, fmt.Errorf("provision oidc user: %w", err)
+		}
+	}
+
+	return s.issueSessionForUser(ctx, user, ip, userAgent)
+}
+
+func (s *SessionService) issueSessionForUser(ctx context.Context, user *domain.User, ip, userAgent string) (*domain.Session, string, *domain.User, error) {
 	wsID, role, err := s.repo.GetUserPrimaryWorkspace(ctx, user.ID)
 	if err != nil {
 		return nil, "", nil, fmt.Errorf("workspace membership resolution: %w", err)

@@ -254,6 +254,57 @@ func (s *LinkService) ListLinks(ctx context.Context, workspaceID uuid.UUID) ([]d
 	return s.repo.ListLinks(ctx, workspaceID)
 }
 
+func (s *LinkService) GetLink(ctx context.Context, workspaceID, linkID uuid.UUID) (*domain.LinkItem, error) {
+	return s.repo.GetLinkByID(ctx, workspaceID, linkID)
+}
+
+type UpdateLinkRequest struct {
+	DestinationURL *string    `json:"destination_url,omitempty"`
+	Enabled        *bool      `json:"enabled,omitempty"`
+	ExpiresAt      *time.Time `json:"expires_at,omitempty"`
+	ClearExpiresAt bool       `json:"clear_expires_at,omitempty"`
+	MaxAccesses    *int64     `json:"max_accesses,omitempty"`
+	ClearMaxAccess bool       `json:"clear_max_accesses,omitempty"`
+}
+
+func (s *LinkService) UpdateLink(ctx context.Context, workspaceID, linkID uuid.UUID, req UpdateLinkRequest) (*domain.LinkItem, error) {
+	if req.DestinationURL != nil {
+		dest := strings.TrimSpace(*req.DestinationURL)
+		if dest == "" {
+			return nil, fmt.Errorf("%w: destination_url cannot be empty", security.ErrInvalidDestinationURL)
+		}
+		if err := security.ValidateDestinationURL(ctx, dest); err != nil {
+			return nil, fmt.Errorf("invalid destination: %w", err)
+		}
+		req.DestinationURL = &dest
+	}
+
+	patch := domain.LinkPatch{
+		DestinationURL: req.DestinationURL,
+		Enabled:        req.Enabled,
+		ExpiresAt:      req.ExpiresAt,
+		ClearExpiresAt: req.ClearExpiresAt,
+		MaxAccesses:    req.MaxAccesses,
+		ClearMaxAccess: req.ClearMaxAccess,
+	}
+
+	domainID, slug, err := s.repo.UpdateLink(ctx, workspaceID, linkID, patch)
+	if err != nil {
+		return nil, err
+	}
+
+	if s.cache != nil && domainID != uuid.Nil && slug != "" {
+		cacheKey := fmt.Sprintf("%s:%s", domainID.String(), slug)
+		s.cache.Delete(ctx, cacheKey)
+	}
+
+	return s.repo.GetLinkByID(ctx, workspaceID, linkID)
+}
+
+func (s *LinkService) GetLinkStats(ctx context.Context, workspaceID, linkID uuid.UUID, recentLimit int) (*domain.LinkStats, error) {
+	return s.repo.GetLinkStats(ctx, workspaceID, linkID, recentLimit)
+}
+
 func (s *LinkService) DeleteLink(ctx context.Context, workspaceID, linkID uuid.UUID) error {
 	domainID, slug, err := s.repo.DeleteLink(ctx, workspaceID, linkID)
 	if err != nil {
