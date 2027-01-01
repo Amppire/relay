@@ -75,7 +75,7 @@ components:
         expires_at: { type: string, format: date-time }
         max_accesses: { type: integer, format: int64 }
         fallback_url: { type: string, format: uri }
-        preserve_query: { type: boolean, default: true }
+        preserve_query: { type: boolean, default: false }
 
     UpdateLinkRequest:
       type: object
@@ -97,6 +97,120 @@ components:
         destination_url: { type: string, format: uri }
         expires_at: { type: string, format: date-time }
         created_at: { type: string, format: date-time }
+
+    CreateAPIKeyResponse:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        token: { type: string, description: Raw API key secret returned only once }
+        key_prefix: { type: string }
+        scopes:
+          type: array
+          items: { type: string }
+        expires_at: { type: string, format: date-time }
+        created_at: { type: string, format: date-time }
+
+    CreatePasteRequest:
+      type: object
+      required: [content]
+      properties:
+        content: { type: string }
+        format: { type: string, enum: [plaintext, markdown, code] }
+        language: { type: string }
+        title: { type: string }
+        slug: { type: string }
+        hostname: { type: string }
+        expires_at: { type: string, format: date-time }
+        max_accesses: { type: integer, format: int64 }
+        line_numbers: { type: boolean }
+        raw_enabled: { type: boolean }
+
+    CreatePasteResponse:
+      type: object
+      properties:
+        link_id: { type: string, format: uuid }
+        resource_id: { type: string, format: uuid }
+        slug: { type: string }
+        url: { type: string, format: uri }
+        raw_url: { type: string, format: uri }
+        format: { type: string }
+        language: { type: string }
+        expires_at: { type: string, format: date-time }
+        created_at: { type: string, format: date-time }
+
+    CreateSecretRequest:
+      type: object
+      required: [ciphertext, nonce]
+      properties:
+        ciphertext: { type: string, format: byte }
+        nonce: { type: string, format: byte }
+        cipher: { type: string }
+        cipher_version: { type: integer }
+        wrapped_dek: { type: string, format: byte }
+        salt: { type: string, format: byte }
+        kdf_params: { type: string }
+        encrypted_metadata: { type: string, format: byte }
+        destroy_after_read: { type: boolean }
+        title: { type: string }
+        slug: { type: string }
+        hostname: { type: string }
+        expires_at: { type: string, format: date-time }
+
+    CreateSecretResponse:
+      type: object
+      properties:
+        link_id: { type: string, format: uuid }
+        resource_id: { type: string, format: uuid }
+        slug: { type: string }
+        url: { type: string, format: uri }
+        expires_at: { type: string, format: date-time }
+        created_at: { type: string, format: date-time }
+
+    SecretPayloadResponse:
+      type: object
+      properties:
+        resource_id: { type: string, format: uuid }
+        ciphertext: { type: string, format: byte }
+        cipher: { type: string }
+        cipher_version: { type: integer }
+        nonce: { type: string, format: byte }
+        wrapped_dek: { type: string, format: byte }
+        salt: { type: string, format: byte }
+        kdf_params: { type: string }
+        encrypted_metadata: { type: string, format: byte }
+        destroy_after_read: { type: boolean }
+        consumed_at: { type: string, format: date-time }
+
+    UploadFileResponse:
+      type: object
+      properties:
+        link_id: { type: string, format: uuid }
+        slug: { type: string }
+        url: { type: string, format: uri }
+        filename: { type: string }
+
+    CreateRequestPortalInput:
+      type: object
+      required: [public_key]
+      properties:
+        public_key: { type: string }
+        title: { type: string }
+        slug: { type: string }
+        expires_at: { type: string, format: date-time }
+
+    CreateRequestPortalResponse:
+      type: object
+      properties:
+        url: { type: string, format: uri }
+
+    FulfillRequestInput:
+      type: object
+      required: [payload, encrypted_key, nonce]
+      properties:
+        payload: { type: string, format: byte }
+        encrypted_key: { type: string, format: byte }
+        nonce: { type: string, format: byte }
 
     LinkItem:
       type: object
@@ -266,6 +380,8 @@ paths:
   /api/v1/auth/me:
     get:
       summary: Get current authenticated user and CSRF token
+      security:
+        - cookieAuth: []
       responses:
         '200':
           description: Session details
@@ -321,10 +437,18 @@ paths:
           schema: { type: string }
       responses:
         '200':
-          description: Authenticated JSON response (or 302 redirect if RELAY_OIDC_REDIRECT_URL is set)
+          description: Authenticated JSON response when RELAY_OIDC_REDIRECT_URL is not configured
           content:
             application/json:
               schema: { $ref: '#/components/schemas/AuthResponse' }
+        '302':
+          description: Redirect to post-login UI URL when RELAY_OIDC_REDIRECT_URL is configured
+          headers:
+            Location:
+              description: Target redirect URL
+              schema: { type: string, format: uri }
+        '409':
+          description: Unlinked local account with matching email already exists
 
   /api/v1/links:
     get:
@@ -339,6 +463,11 @@ paths:
                 items: { $ref: '#/components/schemas/LinkItem' }
     post:
       summary: Create a short redirect link
+      security:
+        - cookieAuth: []
+          csrfHeader: []
+        - bearerAuth: []
+        - {}
       requestBody:
         required: true
         content:
@@ -439,7 +568,11 @@ paths:
                   items: { type: string }
                 expires_at: { type: string, format: date-time }
       responses:
-        '201': { description: API key created (raw token returned once) }
+        '201':
+          description: API key created (raw token returned once)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CreateAPIKeyResponse' }
 
   /api/v1/api-keys/{id}:
     delete:
@@ -553,14 +686,42 @@ paths:
   /api/v1/pastes:
     post:
       summary: Create a paste resource
+      security:
+        - cookieAuth: []
+          csrfHeader: []
+        - bearerAuth: []
+        - {}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreatePasteRequest' }
       responses:
-        '201': { description: Paste created }
+        '201':
+          description: Paste created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CreatePasteResponse' }
 
   /api/v1/secrets:
     post:
       summary: Store a client-side encrypted zero-knowledge secret
+      security:
+        - cookieAuth: []
+          csrfHeader: []
+        - bearerAuth: []
+        - {}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateSecretRequest' }
       responses:
-        '201': { description: Secret stored }
+        '201':
+          description: Secret stored
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CreateSecretResponse' }
 
   /api/v1/secrets/{slug}:
     get:
@@ -572,20 +733,59 @@ paths:
           required: true
           schema: { type: string }
       responses:
-        '200': { description: Ciphertext payload }
+        '200':
+          description: Ciphertext payload
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SecretPayloadResponse' }
         '410': { description: Secret already consumed }
 
   /api/v1/files:
     post:
       summary: Upload an encrypted file stream
+      security:
+        - cookieAuth: []
+          csrfHeader: []
+        - bearerAuth: []
+        - {}
+      parameters:
+        - name: X-Relay-Filename
+          in: header
+          required: false
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
       responses:
-        '201': { description: File uploaded }
+        '201':
+          description: File uploaded
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/UploadFileResponse' }
 
   /api/v1/requests:
     post:
       summary: Create an asymmetric encrypted request portal
+      security:
+        - cookieAuth: []
+          csrfHeader: []
+        - bearerAuth: []
+        - {}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateRequestPortalInput' }
       responses:
-        '201': { description: Request portal created }
+        '201':
+          description: Request portal created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CreateRequestPortalResponse' }
 
   /api/v1/requests/{slug}/fulfill:
     post:
@@ -596,5 +796,17 @@ paths:
           in: path
           required: true
           schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/FulfillRequestInput' }
       responses:
-        '200': { description: Request fulfilled }
+        '200':
+          description: Request fulfilled
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string }
