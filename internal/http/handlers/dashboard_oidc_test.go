@@ -38,6 +38,7 @@ func setupDashboardTestRouter(t *testing.T, dbPath string, oidcSvc *services.OID
 	memCache := cache.NewMemoryCache()
 	analyticsWorker := analytics.NewAsyncBuffer(repo, 100, 10, 50*time.Millisecond, nil)
 	policyService := services.NewPolicyService(repo, nil)
+	policyService.SetCache(memCache)
 	linkService := services.NewLinkService(repo, policyService, memCache, analyticsWorker, "http://localhost:8080")
 	pasteService := services.NewPasteService(repo, "http://localhost:8080")
 	secretService := services.NewSecretService(repo, "http://localhost:8080")
@@ -186,7 +187,7 @@ func TestDashboardCRUDAndLinkStats(t *testing.T) {
 		t.Fatalf("expected destination %s, got %s", newDest, updated.DestinationURL)
 	}
 
-	// Trigger a redirect and wait briefly for async analytics buffer flush
+	// Trigger a redirect and poll with a bounded deadline until async analytics event is flushed
 	redirReq := httptest.NewRequest(http.MethodGet, "/dash-crud", nil)
 	redirReq.Header.Set("Referer", "https://news.ycombinator.com/")
 	redirRec := httptest.NewRecorder()
@@ -194,16 +195,38 @@ func TestDashboardCRUDAndLinkStats(t *testing.T) {
 	if redirRec.Code != http.StatusFound || redirRec.Header().Get("Location") != newDest {
 		t.Fatalf("expected 302 to %s, got %d -> %s", newDest, redirRec.Code, redirRec.Header().Get("Location"))
 	}
-	time.Sleep(80 * time.Millisecond)
 
-	statsRec := doAuthReq(http.MethodGet, fmt.Sprintf("/api/v1/links/%s/stats", created.LinkID), nil)
-	if statsRec.Code != http.StatusOK {
-		t.Fatalf("stats failed: %d %s", statsRec.Code, statsRec.Body.String())
-	}
 	var stats domain.LinkStats
-	_ = json.Unmarshal(statsRec.Body.Bytes(), &stats)
+	deadline := time.Now().Add(1 * time.Second)
+	for time.Now().Before(deadline) {
+		statsRec := doAuthReq(http.MethodGet, fmt.Sprintf("/api/v1/links/%s/stats", created.LinkID), nil)
+		if statsRec.Code != http.StatusOK {
+			t.Fatalf("stats failed: %d %s", statsRec.Code, statsRec.Body.String())
+		}
+		_ = json.Unmarshal(statsRec.Body.Bytes(), &stats)
+		if len(stats.RecentEvents) > 0 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
 	if stats.TotalClicks < 1 {
 		t.Fatalf("expected at least 1 click in stats, got %d", stats.TotalClicks)
+	}
+	if len(stats.RecentEvents) == 0 {
+		t.Fatalf("expected async analytics event to be recorded in RecentEvents")
+	}
+	if stats.RecentEvents[0].LinkID != created.LinkID || stats.RecentEvents[0].Referer != "https://news.ycombinator.com/" {
+		t.Fatalf("unexpected recent event: %+v", stats.RecentEvents[0])
+	}
+	foundReferer := false
+	for _, ref := range stats.TopReferers {
+		if ref.Key == "https://news.ycombinator.com/" && ref.Count >= 1 {
+			foundReferer = true
+			break
+		}
+	}
+	if !foundReferer {
+		t.Fatalf("expected referer bucket https://news.ycombinator.com/ in TopReferers, got %+v", stats.TopReferers)
 	}
 
 	// 3. API Keys: Create -> List -> Revoke
@@ -272,17 +295,26 @@ func TestDashboardCRUDAndLinkStats(t *testing.T) {
 func TestOIDCLoginAndCallbackPKCEFlow(t *testing.T) {
 	var capturedChallenge string
 	var idpURL string
+	var nextSub = "oidc-sub-123"
+	var nextEmail = "sso.user@company.com"
 
-	// Mock OIDC Identity Provider
-	idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	// Mock TLS OIDC Identity Provider requiring client_secret_basic (OIDC Discovery default)
+	idp := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/.well-known/openid-configuration":
-			_ = json.NewEncoder(w).Encode(map[string]string{
-				"authorization_endpoint": idpURL + "/authorize",
-				"token_endpoint":         idpURL + "/token",
-				"userinfo_endpoint":      idpURL + "/userinfo",
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"authorization_endpoint":              idpURL + "/authorize",
+				"token_endpoint":                      idpURL + "/token",
+				"userinfo_endpoint":                   idpURL + "/userinfo",
+				"token_endpoint_auth_methods_supported": []string{"client_secret_basic"},
 			})
 		case "/token":
+			cid, csec, ok := r.BasicAuth()
+			if !ok || cid != "relay-client" || csec != "relay-secret" {
+				t.Errorf("expected client_secret_basic auth, got ok=%v cid=%q", ok, cid)
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
 			if err := r.ParseForm(); err != nil {
 				w.WriteHeader(http.StatusBadRequest)
 				return
@@ -306,8 +338,8 @@ func TestOIDCLoginAndCallbackPKCEFlow(t *testing.T) {
 			}
 			verified := true
 			_ = json.NewEncoder(w).Encode(services.OIDCUserInfo{
-				Sub:           "oidc-sub-123",
-				Email:         "sso.user@company.com",
+				Sub:           nextSub,
+				Email:         nextEmail,
 				EmailVerified: &verified,
 				Name:          "SSO User",
 			})
@@ -318,6 +350,14 @@ func TestOIDCLoginAndCallbackPKCEFlow(t *testing.T) {
 	defer idp.Close()
 	idpURL = idp.URL
 
+	// Plaintext http:// issuer must be rejected
+	insecureSvc := services.NewOIDCService([]services.OIDCProviderConfig{
+		{Name: "insecure", Issuer: "http://idp.example.com", ClientID: "c", ClientSecret: "s"},
+	}, "")
+	if len(insecureSvc.ListProviders()) != 0 {
+		t.Fatalf("expected plaintext http:// OIDC issuer to be rejected, got %v", insecureSvc.ListProviders())
+	}
+
 	oidcSvc := services.NewOIDCService([]services.OIDCProviderConfig{
 		{
 			Name:         "okta",
@@ -326,6 +366,7 @@ func TestOIDCLoginAndCallbackPKCEFlow(t *testing.T) {
 			ClientSecret: "relay-secret",
 		},
 	}, "")
+	oidcSvc.SetHTTPClient(idp.Client())
 
 	router, cleanup := setupDashboardTestRouter(t, "test_oidc.db", oidcSvc)
 	defer cleanup()
@@ -406,5 +447,144 @@ func TestOIDCLoginAndCallbackPKCEFlow(t *testing.T) {
 	router.ServeHTTP(replayRec, replayReq)
 	if replayRec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 on OIDC state replay, got %d", replayRec.Code)
+	}
+
+	// 7. Unlinked local email pre-hijacking protection: pre-register victim@company.com locally,
+	// then OIDC login with same email must return 409 Conflict instead of binding to the local account.
+	registerTestUser(t, router, "victim@company.com", "attacker-pass-123", "Attacker PreReg")
+	nextSub = "oidc-sub-victim"
+	nextEmail = "victim@company.com"
+
+	loginRec2 := httptest.NewRecorder()
+	router.ServeHTTP(loginRec2, httptest.NewRequest(http.MethodGet, "/api/v1/auth/oidc/okta/login", nil))
+	loc2, _ := url.Parse(loginRec2.Header().Get("Location"))
+	state2 := loc2.Query().Get("state")
+	capturedChallenge = loc2.Query().Get("code_challenge")
+	var stateCookie2 *http.Cookie
+	for _, c := range loginRec2.Result().Cookies() {
+		if c.Name == "relay_oidc_state" {
+			stateCookie2 = c
+		}
+	}
+
+	cbReq2 := httptest.NewRequest(http.MethodGet, "/api/v1/auth/oidc/okta/callback?code=authcode&state="+state2, nil)
+	cbReq2.AddCookie(stateCookie2)
+	cbRec2 := httptest.NewRecorder()
+	router.ServeHTTP(cbRec2, cbReq2)
+	if cbRec2.Code != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict on unlinked local email collision, got %d: %s", cbRec2.Code, cbRec2.Body.String())
+	}
+}
+
+func TestCachedRedirectMaxAccessesAndPolicyDeletionInvalidation(t *testing.T) {
+	router, cleanup := setupDashboardTestRouter(t, "test_cache_limits_policy.db", nil)
+	defer cleanup()
+
+	cookie, csrf := registerTestUser(t, router, "cacheops@example.com", "strongpassword123", "Cache Ops")
+
+	doAuthReq := func(method, path string, payload any) *httptest.ResponseRecorder {
+		var body *bytes.Reader
+		if payload != nil {
+			b, _ := json.Marshal(payload)
+			body = bytes.NewReader(b)
+		} else {
+			body = bytes.NewReader(nil)
+		}
+		req := httptest.NewRequest(method, path, body)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-CSRF-Token", csrf)
+		req.AddCookie(cookie)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Link created with max_accesses=2 must stop redirecting on 3rd cached request
+	maxTwo := int64(2)
+	cRec := doAuthReq(http.MethodPost, "/api/v1/links", services.CreateLinkRequest{
+		DestinationURL: "https://example.com/limited",
+		Slug:           "limited-create",
+		MaxAccesses:    &maxTwo,
+	})
+	if cRec.Code != http.StatusCreated {
+		t.Fatalf("create limited link failed: %d", cRec.Code)
+	}
+	for i := 1; i <= 3; i++ {
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/limited-create", nil))
+		if i <= 2 && rec.Code != http.StatusFound {
+			t.Fatalf("expected 302 on hit %d, got %d", i, rec.Code)
+		}
+		if i == 3 && rec.Code != http.StatusNotFound {
+			t.Fatalf("expected 404 after max_accesses reached on cached link, got %d", rec.Code)
+		}
+	}
+
+	// 2. Link patched with max_accesses=1 must stop redirecting on 2nd cached request
+	cRec2 := doAuthReq(http.MethodPost, "/api/v1/links", services.CreateLinkRequest{
+		DestinationURL: "https://example.com/patch-limited",
+		Slug:           "limited-patch",
+	})
+	var created2 services.CreateLinkResponse
+	_ = json.Unmarshal(cRec2.Body.Bytes(), &created2)
+
+	maxOne := int64(1)
+	pRec := doAuthReq(http.MethodPatch, fmt.Sprintf("/api/v1/links/%s", created2.LinkID), services.UpdateLinkRequest{
+		MaxAccesses: &maxOne,
+	})
+	if pRec.Code != http.StatusOK {
+		t.Fatalf("patch max_accesses failed: %d", pRec.Code)
+	}
+	rec1 := httptest.NewRecorder()
+	router.ServeHTTP(rec1, httptest.NewRequest(http.MethodGet, "/limited-patch", nil))
+	if rec1.Code != http.StatusFound {
+		t.Fatalf("expected 302 on first patched redirect, got %d", rec1.Code)
+	}
+	rec2 := httptest.NewRecorder()
+	router.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "/limited-patch", nil))
+	if rec2.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 on second patched redirect past max_accesses, got %d", rec2.Code)
+	}
+
+	// 3. Policy deletion must invalidate cached redirects so previously bound links continue working
+	polRec := doAuthReq(http.MethodPost, "/api/v1/policies", services.CreatePolicyRequest{
+		Name: "Allow Local",
+		Rules: domain.PolicyRule{
+			Allow: domain.RuleDefinition{AllowedCIDRs: []string{"10.0.0.0/8"}},
+		},
+	})
+	var pol domain.Policy
+	_ = json.Unmarshal(polRec.Body.Bytes(), &pol)
+
+	polLinkRec := doAuthReq(http.MethodPost, "/api/v1/links", services.CreateLinkRequest{
+		DestinationURL: "https://example.com/pol-bound",
+		Slug:           "pol-bound",
+		PolicyID:       &pol.ID,
+	})
+	if polLinkRec.Code != http.StatusCreated {
+		t.Fatalf("create policy-bound link failed: %d", polLinkRec.Code)
+	}
+
+	// Warm cache via allowed IP
+	okReq := httptest.NewRequest(http.MethodGet, "/pol-bound", nil)
+	okReq.RemoteAddr = "10.1.2.3:1234"
+	okRec := httptest.NewRecorder()
+	router.ServeHTTP(okRec, okReq)
+	if okRec.Code != http.StatusFound {
+		t.Fatalf("expected 302 before policy deletion, got %d", okRec.Code)
+	}
+
+	// Delete policy -> cache must be invalidated so redirect succeeds without policy
+	delPolRec := doAuthReq(http.MethodDelete, fmt.Sprintf("/api/v1/policies/%s", pol.ID), nil)
+	if delPolRec.Code != http.StatusNoContent {
+		t.Fatalf("delete policy failed: %d", delPolRec.Code)
+	}
+
+	afterDelReq := httptest.NewRequest(http.MethodGet, "/pol-bound", nil)
+	afterDelReq.RemoteAddr = "203.0.113.55:1234"
+	afterDelRec := httptest.NewRecorder()
+	router.ServeHTTP(afterDelRec, afterDelReq)
+	if afterDelRec.Code != http.StatusFound {
+		t.Fatalf("expected 302 after policy deletion (cache invalidated), got %d", afterDelRec.Code)
 	}
 }
