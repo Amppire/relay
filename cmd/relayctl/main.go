@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"flag"
@@ -16,6 +17,7 @@ import (
 	"github.com/relay/relay/internal/core/domain"
 	"github.com/relay/relay/internal/core/services"
 	"github.com/relay/relay/internal/platform/crypto"
+	"github.com/relay/relay/internal/platform/db"
 )
 
 func main() {
@@ -95,6 +97,7 @@ func runShortenCmd(args []string) {
 	slug := fs.String("slug", "", "Custom slug")
 	endpoint := fs.String("endpoint", "http://localhost:8080", "Relay server address")
 	token := fs.String("token", "", "API key (optional)")
+	allowInsecureHTTP := fs.Bool("allow-insecure-http", false, "Allow sending API tokens over plaintext HTTP to remote hosts")
 	expire := fs.String("expire", "", "Expiration duration (e.g. 1h, 24h, 7d)")
 	maxAccesses := fs.Int64("max", 0, "Maximum allowed clicks")
 	_ = fs.Parse(args)
@@ -141,11 +144,8 @@ func runShortenCmd(args []string) {
 	url := strings.TrimRight(targetEndpoint, "/") + "/api/v1/links"
 	req, _ := http.NewRequest(http.MethodPost, url, bytes.NewReader(data))
 	req.Header.Set("Content-Type", "application/json")
-	if targetToken != "" {
-		req.Header.Set("Authorization", "Bearer "+targetToken)
-	}
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := DoCLIRequest(req, targetToken, *allowInsecureHTTP)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Failed to connect to Relay server: %v\n", err)
 		os.Exit(1)
@@ -175,6 +175,7 @@ func runPasteCmd(args []string) {
 	slug := fs.String("slug", "", "Custom slug")
 	endpoint := fs.String("endpoint", "http://localhost:8080", "Relay server address")
 	token := fs.String("token", "", "API key (optional)")
+	allowInsecureHTTP := fs.Bool("allow-insecure-http", false, "Allow sending API tokens over plaintext HTTP to remote hosts")
 	expire := fs.String("expire", "", "Expiration duration (e.g. 1h, 24h, 7d)")
 	maxAccesses := fs.Int64("max", 0, "Maximum allowed views")
 	_ = fs.Parse(args)
@@ -244,11 +245,8 @@ func runPasteCmd(args []string) {
 	url := strings.TrimRight(*endpoint, "/") + "/api/v1/pastes"
 	req, _ := http.NewRequest(http.MethodPost, url, bytes.NewReader(data))
 	req.Header.Set("Content-Type", "application/json")
-	if *token != "" {
-		req.Header.Set("Authorization", "Bearer "+*token)
-	}
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := DoCLIRequest(req, *token, *allowInsecureHTTP)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Failed to connect to Relay server: %v\n", err)
 		os.Exit(1)
@@ -288,6 +286,7 @@ func runSecretCmd(args []string) {
 		slug := fs.String("slug", "", "Custom slug")
 		endpoint := fs.String("endpoint", "http://localhost:8080", "Relay server address")
 		token := fs.String("token", "", "API key (optional)")
+		allowInsecureHTTP := fs.Bool("allow-insecure-http", false, "Allow sending API tokens over plaintext HTTP to remote hosts")
 		expire := fs.String("expire", "", "Expiration duration (e.g. 1h, 24h, 7d)")
 		_ = fs.Parse(args[1:])
 
@@ -368,11 +367,8 @@ func runSecretCmd(args []string) {
 		url := strings.TrimRight(*endpoint, "/") + "/api/v1/secrets"
 		req, _ := http.NewRequest(http.MethodPost, url, bytes.NewReader(data))
 		req.Header.Set("Content-Type", "application/json")
-		if *token != "" {
-			req.Header.Set("Authorization", "Bearer "+*token)
-		}
 
-		resp, err := http.DefaultClient.Do(req)
+		resp, err := DoCLIRequest(req, *token, *allowInsecureHTTP)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Failed to connect to Relay server: %v\n", err)
 			os.Exit(1)
@@ -480,27 +476,83 @@ func runSecretCmd(args []string) {
 	}
 }
 
+func bootstrapDefaultWorkspaceKey(ctx context.Context, dbPath, name string, scopes []string) (*services.CreateAPIKeyResponse, error) {
+	repo, err := db.NewSQLiteRepository(dbPath)
+	if err != nil {
+		return nil, fmt.Errorf("open database: %w", err)
+	}
+	defer repo.Close()
+
+	ws, _, err := repo.GetOrCreateDefaultWorkspace(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("resolve default workspace: %w", err)
+	}
+
+	authService := services.NewAuthService(repo)
+	return authService.GenerateAPIKey(ctx, services.CreateAPIKeyRequest{
+		WorkspaceID: ws.ID,
+		Name:        name,
+		Scopes:      scopes,
+	}, nil)
+}
+
 func runKeysCmd(args []string) {
 	if len(args) < 1 {
-		fmt.Println("Usage: relayctl keys <create|list>")
+		fmt.Println("Usage: relayctl keys <create|bootstrap>")
 		os.Exit(1)
 	}
 
 	sub := args[0]
 	switch sub {
+	case "bootstrap":
+		fs := flag.NewFlagSet("keys bootstrap", flag.ExitOnError)
+		dbPath := fs.String("db", "relay.db", "Local SQLite database path (operator-only recovery/bootstrap)")
+		name := fs.String("name", "default-workspace-admin", "Name of the API key")
+		scopes := fs.String("scopes", "*", "Comma-separated scopes for the default workspace key")
+		_ = fs.Parse(args[1:])
+
+		if envDB := os.Getenv("DATABASE_PATH"); envDB != "" && *dbPath == "relay.db" {
+			*dbPath = envDB
+		}
+
+		var scopeList []string
+		for _, s := range strings.Split(*scopes, ",") {
+			if trimmed := strings.TrimSpace(s); trimmed != "" {
+				if !domain.IsValidScope(trimmed) {
+					fmt.Fprintf(os.Stderr, "Invalid scope: %q\n", trimmed)
+					os.Exit(1)
+				}
+				scopeList = append(scopeList, trimmed)
+			}
+		}
+
+		created, err := bootstrapDefaultWorkspaceKey(context.Background(), *dbPath, *name, scopeList)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Failed to bootstrap default-workspace API key: %v\n", err)
+			os.Exit(1)
+		}
+
+		fmt.Println("Default-workspace API key bootstrapped successfully!")
+		fmt.Println("Token (save this now, it cannot be shown again):")
+		fmt.Printf("  %s\n\n", created.Token)
+		fmt.Printf("Prefix: %s | Scopes: %v\n", created.KeyPrefix, created.Scopes)
+		fmt.Println("Save to your CLI profile with: relayctl config set-token <token>")
+
 	case "create":
 		fs := flag.NewFlagSet("keys create", flag.ExitOnError)
 		name := fs.String("name", "cli-key", "Name of the API key")
 		scopes := fs.String("scopes", "", "Comma-separated scopes (omit to inherit caller's scopes)")
 		endpointFlag := fs.String("endpoint", "", "Relay server address")
 		tokenFlag := fs.String("token", "", "Bearer API key with api_key:write scope (or set RELAY_API_KEY / active profile)")
+		allowInsecureHTTP := fs.Bool("allow-insecure-http", false, "Allow sending API tokens over plaintext HTTP to remote hosts")
 		_ = fs.Parse(args[1:])
 
 		endpoint, token := ResolveTarget(*endpointFlag, *tokenFlag)
 		if token == "" {
 			fmt.Fprintln(os.Stderr, "Error: authentication required to create API keys.")
 			fmt.Fprintln(os.Stderr, "Pass --token, set RELAY_API_KEY, or save a token with 'relayctl config set-token <token>'.")
-			fmt.Fprintln(os.Stderr, "Note: bootstrapping your first API key requires registering/logging in via HTTP (POST /api/v1/auth/register or /api/v1/auth/login) and calling POST /api/v1/api-keys with your session cookie and X-CSRF-Token.")
+			fmt.Fprintln(os.Stderr, "For user workspaces, register/login via HTTP (POST /api/v1/auth/register or /api/v1/auth/login) and call POST /api/v1/api-keys with your session cookie and X-CSRF-Token.")
+			fmt.Fprintln(os.Stderr, "For operator recovery of the default workspace, run locally: relayctl keys bootstrap --db <path/to/relay.db>")
 			os.Exit(1)
 		}
 
@@ -524,9 +576,8 @@ func runKeysCmd(args []string) {
 			os.Exit(1)
 		}
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Authorization", "Bearer "+token)
 
-		resp, err := http.DefaultClient.Do(req)
+		resp, err := DoCLIRequest(req, token, *allowInsecureHTTP)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Failed to connect: %v\n", err)
 			os.Exit(1)
