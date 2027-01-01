@@ -43,6 +43,7 @@ type Repository interface {
 	ConsumeSecret(ctx context.Context, resourceID uuid.UUID) (*domain.SecretResource, error)
 	GetResourceByID(ctx context.Context, id uuid.UUID) (*domain.Resource, error)
 	IncrementAccessCount(ctx context.Context, resourceID uuid.UUID) error
+	ConsumeResourceAccess(ctx context.Context, resourceID uuid.UUID) (int64, error)
 	DeleteLink(ctx context.Context, workspaceID, id uuid.UUID) (uuid.UUID, string, error)
 	GetLinkByID(ctx context.Context, workspaceID, id uuid.UUID) (*domain.LinkItem, error)
 	UpdateLink(ctx context.Context, workspaceID, id uuid.UUID, patch domain.LinkPatch) (uuid.UUID, string, error)
@@ -50,7 +51,9 @@ type Repository interface {
 
 	// Users & Sessions
 	CreateUser(ctx context.Context, user *domain.User, passwordHash string) error
+	CreateOIDCUser(ctx context.Context, user *domain.User, passwordHash, issuer, subject string) error
 	GetUserByEmail(ctx context.Context, email string) (*domain.User, string, error) // returns user and password_hash
+	GetUserByOIDCIdentity(ctx context.Context, issuer, subject string) (*domain.User, error)
 	GetUserPrimaryWorkspace(ctx context.Context, userID uuid.UUID) (uuid.UUID, domain.Role, error)
 	CreateSession(ctx context.Context, session *domain.Session) error
 	GetSessionByHash(ctx context.Context, sessionHash string) (*domain.Session, *domain.User, error)
@@ -97,6 +100,7 @@ type Cache interface {
 	Set(ctx context.Context, key string, val *ResolvedRedirect)
 	SetIfGeneration(ctx context.Context, key string, val *ResolvedRedirect, expectedGen uint64) bool
 	Delete(ctx context.Context, key string)
+	Clear(ctx context.Context)
 }
 
 type AnalyticsBuffer interface {

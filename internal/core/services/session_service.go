@@ -104,20 +104,27 @@ func (s *SessionService) Login(ctx context.Context, email, password, ip, userAge
 	return s.issueSessionForUser(ctx, user, ip, userAgent)
 }
 
-// IssueSessionForOIDC looks up or provisions an SSO user and creates a new Relay session.
-func (s *SessionService) IssueSessionForOIDC(ctx context.Context, email, name, ip, userAgent string) (*domain.Session, string, *domain.User, error) {
+// IssueSessionForOIDC looks up an existing linked OIDC identity or provisions a new isolated SSO user.
+// Unlinked local accounts with the same email are rejected with ErrOIDCEmailCollision to prevent pre-hijacking.
+func (s *SessionService) IssueSessionForOIDC(ctx context.Context, issuer, subject, email, name, ip, userAgent string) (*domain.Session, string, *domain.User, error) {
+	issuer = strings.TrimSpace(issuer)
+	subject = strings.TrimSpace(subject)
+	if issuer == "" || subject == "" {
+		return nil, "", nil, fmt.Errorf("%w: missing oidc issuer or subject", domain.ErrValidation)
+	}
+
 	email = strings.TrimSpace(strings.ToLower(email))
 	if _, err := mail.ParseAddress(email); err != nil {
 		return nil, "", nil, fmt.Errorf("%w: invalid oidc email", domain.ErrValidation)
 	}
 
-	user, _, err := s.repo.GetUserByEmail(ctx, email)
+	user, err := s.repo.GetUserByOIDCIdentity(ctx, issuer, subject)
 	if err != nil {
 		if !errors.Is(err, domain.ErrNotFound) {
 			return nil, "", nil, err
 		}
 
-		// Provision new SSO user with an unusable random password hash
+		// Provision new SSO user bound to (issuer, subject) with an unusable random password hash
 		if strings.TrimSpace(name) == "" {
 			name = strings.Split(email, "@")[0]
 		}
@@ -139,7 +146,10 @@ func (s *SessionService) IssueSessionForOIDC(ctx context.Context, email, name, i
 			CreatedAt: now,
 			UpdatedAt: now,
 		}
-		if err := s.repo.CreateUser(ctx, user, string(hashed)); err != nil {
+		if err := s.repo.CreateOIDCUser(ctx, user, string(hashed), issuer, subject); err != nil {
+			if errors.Is(err, domain.ErrAlreadyExists) {
+				return nil, "", nil, domain.ErrOIDCEmailCollision
+			}
 			return nil, "", nil, fmt.Errorf("provision oidc user: %w", err)
 		}
 	}

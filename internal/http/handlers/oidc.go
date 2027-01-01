@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/relay/relay/internal/core/domain"
 	"github.com/relay/relay/internal/core/services"
 	"github.com/relay/relay/internal/http/middleware"
 )
@@ -118,10 +119,15 @@ func (h *APIHandler) OIDCCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sess, rawToken, user, err := h.sessionService.IssueSessionForOIDC(r.Context(), userInfo.Email, userInfo.Name, r.RemoteAddr, r.UserAgent())
+	sess, rawToken, user, err := h.sessionService.IssueSessionForOIDC(r.Context(), userInfo.Issuer, userInfo.Sub, userInfo.Email, userInfo.Name, r.RemoteAddr, r.UserAgent())
 	if err != nil {
-		slog.Error("oidc session issuance failed", "err", err)
 		w.Header().Set("Content-Type", "application/json")
+		if errors.Is(err, domain.ErrOIDCEmailCollision) {
+			w.WriteHeader(http.StatusConflict)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "an unlinked local account with this email already exists"})
+			return
+		}
+		slog.Error("oidc session issuance failed", "err", err)
 		w.WriteHeader(http.StatusInternalServerError)
 		_ = json.NewEncoder(w).Encode(map[string]string{"error": "failed to create session"})
 		return

@@ -205,6 +205,93 @@ func (r *SQLiteRepository) CreateUser(ctx context.Context, user *domain.User, pa
 	return tx.Commit()
 }
 
+func (r *SQLiteRepository) CreateOIDCUser(ctx context.Context, user *domain.User, passwordHash, issuer, subject string) error {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	_, err = tx.ExecContext(ctx, `
+		INSERT INTO users (id, email, name, status, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?)
+	`, user.ID.String(), user.Email, user.Name, user.Status, user.CreatedAt, user.UpdatedAt)
+	if err != nil {
+		if isUniqueConstraintErr(err) {
+			return domain.ErrAlreadyExists
+		}
+		return err
+	}
+
+	_, err = tx.ExecContext(ctx, `
+		INSERT INTO user_credentials (user_id, password_hash, created_at, updated_at)
+		VALUES (?, ?, ?, ?)
+	`, user.ID.String(), passwordHash, user.CreatedAt, user.UpdatedAt)
+	if err != nil {
+		return err
+	}
+
+	_, err = tx.ExecContext(ctx, `
+		INSERT INTO user_oidc_identities (id, user_id, issuer, subject, created_at)
+		VALUES (?, ?, ?, ?, ?)
+	`, uuid.New().String(), user.ID.String(), issuer, subject, user.CreatedAt)
+	if err != nil {
+		if isUniqueConstraintErr(err) {
+			return domain.ErrAlreadyExists
+		}
+		return err
+	}
+
+	wsID := uuid.New()
+	wsSlug := fmt.Sprintf("user-%s", user.ID.String())
+	wsName := fmt.Sprintf("%s's Workspace", user.Name)
+	_, err = tx.ExecContext(ctx, `
+		INSERT INTO workspaces (id, name, slug, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?)
+	`, wsID.String(), wsName, wsSlug, user.CreatedAt, user.UpdatedAt)
+	if err != nil {
+		return err
+	}
+
+	_, err = tx.ExecContext(ctx, `
+		INSERT INTO workspace_members (id, workspace_id, user_id, role, created_at)
+		VALUES (?, ?, ?, ?, ?)
+	`, uuid.New().String(), wsID.String(), user.ID.String(), string(domain.RoleOwner), user.CreatedAt)
+	if err != nil {
+		return err
+	}
+
+	return tx.Commit()
+}
+
+func (r *SQLiteRepository) GetUserByOIDCIdentity(ctx context.Context, issuer, subject string) (*domain.User, error) {
+	row := r.db.QueryRowContext(ctx, `
+		SELECT u.id, u.email, u.name, u.status, u.created_at, u.updated_at
+		FROM user_oidc_identities oi
+		JOIN users u ON u.id = oi.user_id
+		WHERE oi.issuer = ? AND oi.subject = ?
+	`, issuer, subject)
+
+	var id, uEmail, name, status string
+	var created, updated time.Time
+	if err := row.Scan(&id, &uEmail, &name, &status, &created, &updated); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, domain.ErrNotFound
+		}
+		return nil, err
+	}
+
+	pid, _ := uuid.Parse(id)
+	return &domain.User{
+		ID:        pid,
+		Email:     uEmail,
+		Name:      name,
+		Status:    status,
+		CreatedAt: created,
+		UpdatedAt: updated,
+	}, nil
+}
+
 func (r *SQLiteRepository) GetUserPrimaryWorkspace(ctx context.Context, userID uuid.UUID) (uuid.UUID, domain.Role, error) {
 	row := r.db.QueryRowContext(ctx, `
 		SELECT workspace_id, role
@@ -1140,6 +1227,48 @@ func (r *SQLiteRepository) GetResourceByID(ctx context.Context, id uuid.UUID) (*
 func (r *SQLiteRepository) IncrementAccessCount(ctx context.Context, resourceID uuid.UUID) error {
 	_, err := r.db.ExecContext(ctx, "UPDATE resources SET access_count = access_count + 1 WHERE id = ?", resourceID.String())
 	return err
+}
+
+// ConsumeResourceAccess atomically checks status and max_accesses and increments access_count in a single conditional write.
+func (r *SQLiteRepository) ConsumeResourceAccess(ctx context.Context, resourceID uuid.UUID) (int64, error) {
+	res, err := r.db.ExecContext(ctx, `
+		UPDATE resources
+		SET access_count = access_count + 1
+		WHERE id = ?
+		  AND status = 'active'
+		  AND (max_accesses IS NULL OR access_count < max_accesses)
+	`, resourceID.String())
+	if err != nil {
+		return 0, err
+	}
+
+	rows, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+
+	var status string
+	var maxAccess *int64
+	var accessCount int64
+	row := r.db.QueryRowContext(ctx, "SELECT status, max_accesses, access_count FROM resources WHERE id = ?", resourceID.String())
+	if scanErr := row.Scan(&status, &maxAccess, &accessCount); scanErr != nil {
+		if errors.Is(scanErr, sql.ErrNoRows) {
+			return 0, domain.ErrNotFound
+		}
+		return 0, scanErr
+	}
+
+	if rows == 0 {
+		if status != string(domain.StatusActive) {
+			return accessCount, domain.ErrRevoked
+		}
+		if maxAccess != nil && accessCount >= *maxAccess {
+			return accessCount, domain.ErrMaxAccessCount
+		}
+		return accessCount, domain.ErrNotFound
+	}
+
+	return accessCount, nil
 }
 
 func (r *SQLiteRepository) DeleteLink(ctx context.Context, workspaceID, id uuid.UUID) (uuid.UUID, string, error) {

@@ -16,6 +16,7 @@ var (
 	ErrCSRFMismatch       = errors.New("invalid or missing CSRF token")
 	ErrValidation         = errors.New("validation error")
 	ErrRegistrationFailed = errors.New("registration failed")
+	ErrOIDCEmailCollision = errors.New("an unlinked local account with this email already exists")
 )
 
 type Session struct {

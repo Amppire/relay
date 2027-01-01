@@ -33,9 +33,10 @@ type OIDCProviderConfig struct {
 }
 
 type oidcDiscoveryDoc struct {
-	AuthorizationEndpoint string `json:"authorization_endpoint"`
-	TokenEndpoint         string `json:"token_endpoint"`
-	UserinfoEndpoint      string `json:"userinfo_endpoint"`
+	AuthorizationEndpoint             string   `json:"authorization_endpoint"`
+	TokenEndpoint                     string   `json:"token_endpoint"`
+	UserinfoEndpoint                  string   `json:"userinfo_endpoint"`
+	TokenEndpointAuthMethodsSupported []string `json:"token_endpoint_auth_methods_supported,omitempty"`
 }
 
 type oidcPendingState struct {
@@ -46,6 +47,7 @@ type oidcPendingState struct {
 }
 
 type OIDCUserInfo struct {
+	Issuer        string `json:"issuer,omitempty"`
 	Sub           string `json:"sub"`
 	Email         string `json:"email"`
 	EmailVerified *bool  `json:"email_verified,omitempty"`
@@ -61,11 +63,45 @@ type OIDCService struct {
 	redirectURL    string
 }
 
+func validateHTTPSURL(raw string) error {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return fmt.Errorf("invalid oidc url %q", raw)
+	}
+	if !strings.EqualFold(u.Scheme, "https") {
+		return fmt.Errorf("oidc endpoint %q must use https scheme", raw)
+	}
+	return nil
+}
+
+func newSecureOIDCClient(base *http.Client) *http.Client {
+	c := &http.Client{Timeout: 10 * time.Second}
+	if base != nil {
+		c.Transport = base.Transport
+		if base.Timeout > 0 {
+			c.Timeout = base.Timeout
+		}
+	}
+	c.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		if !strings.EqualFold(req.URL.Scheme, "https") {
+			return errors.New("refusing non-https redirect on oidc request")
+		}
+		return nil
+	}
+	return c
+}
+
 func NewOIDCService(providers []OIDCProviderConfig, postLoginRedirectURL string) *OIDCService {
 	pMap := make(map[string]OIDCProviderConfig, len(providers))
 	for _, p := range providers {
 		name := strings.ToLower(strings.TrimSpace(p.Name))
 		if name == "" || p.Issuer == "" || p.ClientID == "" {
+			continue
+		}
+		if err := validateHTTPSURL(p.Issuer); err != nil {
 			continue
 		}
 		if len(p.Scopes) == 0 {
@@ -79,9 +115,17 @@ func NewOIDCService(providers []OIDCProviderConfig, postLoginRedirectURL string)
 		providers:      pMap,
 		discoveryCache: make(map[string]oidcDiscoveryDoc),
 		pendingStates:  make(map[string]oidcPendingState),
-		client:         &http.Client{Timeout: 10 * time.Second},
+		client:         newSecureOIDCClient(nil),
 		redirectURL:    strings.TrimSpace(postLoginRedirectURL),
 	}
+}
+
+// SetHTTPClient overrides the underlying HTTP client transport (e.g. for TLS test servers)
+// while preserving HTTPS redirect downgrade protection.
+func (s *OIDCService) SetHTTPClient(client *http.Client) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.client = newSecureOIDCClient(client)
 }
 
 // NewOIDCServiceFromEnv loads OIDC providers from environment variables:
@@ -162,6 +206,15 @@ func (s *OIDCService) discover(ctx context.Context, cfg OIDCProviderConfig) (oid
 	}
 	if doc.AuthorizationEndpoint == "" || doc.TokenEndpoint == "" || doc.UserinfoEndpoint == "" {
 		return oidcDiscoveryDoc{}, fmt.Errorf("incomplete oidc discovery document")
+	}
+	if err := validateHTTPSURL(doc.AuthorizationEndpoint); err != nil {
+		return oidcDiscoveryDoc{}, fmt.Errorf("invalid authorization_endpoint: %w", err)
+	}
+	if err := validateHTTPSURL(doc.TokenEndpoint); err != nil {
+		return oidcDiscoveryDoc{}, fmt.Errorf("invalid token_endpoint: %w", err)
+	}
+	if err := validateHTTPSURL(doc.UserinfoEndpoint); err != nil {
+		return oidcDiscoveryDoc{}, fmt.Errorf("invalid userinfo_endpoint: %w", err)
 	}
 
 	s.mu.Lock()
@@ -261,11 +314,37 @@ func (s *OIDCService) ExchangeAndFetchUser(ctx context.Context, providerName, st
 	form.Set("grant_type", "authorization_code")
 	form.Set("code", code)
 	form.Set("redirect_uri", pending.RedirectURI)
-	form.Set("client_id", cfg.ClientID)
-	if cfg.ClientSecret != "" {
-		form.Set("client_secret", cfg.ClientSecret)
-	}
 	form.Set("code_verifier", pending.CodeVerifier)
+
+	useBasicAuth := false
+	if cfg.ClientSecret != "" {
+		if len(doc.TokenEndpointAuthMethodsSupported) == 0 {
+			// OIDC Discovery 1.0 default is client_secret_basic when omitted
+			useBasicAuth = true
+		} else {
+			supportsBasic := false
+			supportsPost := false
+			for _, m := range doc.TokenEndpointAuthMethodsSupported {
+				switch strings.ToLower(strings.TrimSpace(m)) {
+				case "client_secret_basic":
+					supportsBasic = true
+				case "client_secret_post":
+					supportsPost = true
+				}
+			}
+			if supportsBasic {
+				useBasicAuth = true
+			} else if !supportsPost {
+				return nil, fmt.Errorf("oidc provider does not support client_secret_basic or client_secret_post")
+			}
+		}
+		if !useBasicAuth {
+			form.Set("client_id", cfg.ClientID)
+			form.Set("client_secret", cfg.ClientSecret)
+		}
+	} else {
+		form.Set("client_id", cfg.ClientID)
+	}
 
 	tokenReq, err := http.NewRequestWithContext(ctx, http.MethodPost, doc.TokenEndpoint, strings.NewReader(form.Encode()))
 	if err != nil {
@@ -273,6 +352,9 @@ func (s *OIDCService) ExchangeAndFetchUser(ctx context.Context, providerName, st
 	}
 	tokenReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	tokenReq.Header.Set("Accept", "application/json")
+	if useBasicAuth {
+		tokenReq.SetBasicAuth(cfg.ClientID, cfg.ClientSecret)
+	}
 
 	tokenResp, err := s.client.Do(tokenReq)
 	if err != nil {
@@ -316,12 +398,16 @@ func (s *OIDCService) ExchangeAndFetchUser(ctx context.Context, providerName, st
 	if err := json.NewDecoder(io.LimitReader(uiResp.Body, 1<<20)).Decode(&info); err != nil {
 		return nil, fmt.Errorf("decode oidc userinfo: %w", err)
 	}
+	if strings.TrimSpace(info.Sub) == "" {
+		return nil, fmt.Errorf("oidc userinfo did not return a subject")
+	}
 	if strings.TrimSpace(info.Email) == "" {
 		return nil, fmt.Errorf("oidc userinfo did not return an email address")
 	}
 	if info.EmailVerified != nil && !*info.EmailVerified {
 		return nil, fmt.Errorf("oidc account email is not verified")
 	}
+	info.Issuer = cfg.Issuer
 
 	return &info, nil
 }
