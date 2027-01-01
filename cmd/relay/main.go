@@ -17,7 +17,9 @@ func main() {
 	if envPort := os.Getenv("PORT"); envPort != "" {
 		*port = envPort
 	}
-	if envDB := os.Getenv("DATABASE_PATH"); envDB != "" {
+	if envDB := os.Getenv("DATABASE_URL"); envDB != "" {
+		*dbPath = envDB
+	} else if envDB := os.Getenv("DATABASE_PATH"); envDB != "" {
 		*dbPath = envDB
 	}
 

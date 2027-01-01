@@ -108,6 +108,11 @@ type APIHandler struct {
 	authService       *services.AuthService
 	auditService      *services.AuditService
 	sessionService    *services.SessionService
+	oidcService       *services.OIDCService
+}
+
+func (h *APIHandler) SetOIDCService(oidc *services.OIDCService) {
+	h.oidcService = oidc
 }
 
 func NewAPIHandler(
@@ -899,6 +904,259 @@ func (h *APIHandler) DeleteLink(w http.ResponseWriter, r *http.Request) {
 		if errors.Is(err, domain.ErrNotFound) {
 			w.WriteHeader(http.StatusNotFound)
 			_ = json.NewEncoder(w).Encode(map[string]string{"error": "link not found"})
+			return
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+		return
+	}
+
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// GET /api/v1/links/{id}
+func (h *APIHandler) GetLink(w http.ResponseWriter, r *http.Request) {
+	wsID, _ := principalIdentity(r)
+	if wsID == uuid.Nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "unauthorized"})
+		return
+	}
+
+	id, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		http.Error(w, `{"error":"invalid link id"}`, http.StatusBadRequest)
+		return
+	}
+
+	item, err := h.linkService.GetLink(r.Context(), wsID, id)
+	if err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		if errors.Is(err, domain.ErrNotFound) {
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "link not found"})
+			return
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(item)
+}
+
+// PATCH /api/v1/links/{id}
+func (h *APIHandler) UpdateLink(w http.ResponseWriter, r *http.Request) {
+	wsID, _ := principalIdentity(r)
+	if wsID == uuid.Nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "unauthorized"})
+		return
+	}
+
+	id, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		http.Error(w, `{"error":"invalid link id"}`, http.StatusBadRequest)
+		return
+	}
+
+	var req services.UpdateLinkRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, `{"error":"invalid json body"}`, http.StatusBadRequest)
+		return
+	}
+
+	updated, err := h.linkService.UpdateLink(r.Context(), wsID, id, req)
+	if err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		if errors.Is(err, domain.ErrNotFound) {
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "link not found"})
+			return
+		}
+		if errors.Is(err, security.ErrSSRFBlocked) || errors.Is(err, security.ErrInvalidDestinationURL) {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+			return
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(updated)
+}
+
+// GET /api/v1/links/{id}/stats
+func (h *APIHandler) GetLinkStats(w http.ResponseWriter, r *http.Request) {
+	wsID, _ := principalIdentity(r)
+	if wsID == uuid.Nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "unauthorized"})
+		return
+	}
+
+	id, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		http.Error(w, `{"error":"invalid link id"}`, http.StatusBadRequest)
+		return
+	}
+
+	stats, err := h.linkService.GetLinkStats(r.Context(), wsID, id, 50)
+	if err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		if errors.Is(err, domain.ErrNotFound) {
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "link not found"})
+			return
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(stats)
+}
+
+// GET /api/v1/api-keys
+func (h *APIHandler) ListAPIKeys(w http.ResponseWriter, r *http.Request) {
+	wsID, _ := principalIdentity(r)
+	if wsID == uuid.Nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "unauthorized"})
+		return
+	}
+
+	keys, err := h.authService.ListAPIKeys(r.Context(), wsID)
+	if err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+		return
+	}
+	if keys == nil {
+		keys = []domain.APIKey{}
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"api_keys": keys})
+}
+
+// DELETE /api/v1/api-keys/{id}
+func (h *APIHandler) RevokeAPIKey(w http.ResponseWriter, r *http.Request) {
+	wsID, actorID := principalIdentity(r)
+	if wsID == uuid.Nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "unauthorized"})
+		return
+	}
+
+	id, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		http.Error(w, `{"error":"invalid api key id"}`, http.StatusBadRequest)
+		return
+	}
+
+	if err := h.authService.RevokeAPIKey(r.Context(), wsID, id, actorID); err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		if errors.Is(err, domain.ErrNotFound) {
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "api key not found"})
+			return
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+		return
+	}
+
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// DELETE /api/v1/policies/{id}
+func (h *APIHandler) DeletePolicy(w http.ResponseWriter, r *http.Request) {
+	wsID, actorID := principalIdentity(r)
+	if wsID == uuid.Nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "unauthorized"})
+		return
+	}
+
+	id, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		http.Error(w, `{"error":"invalid policy id"}`, http.StatusBadRequest)
+		return
+	}
+
+	if err := h.policyService.DeletePolicy(r.Context(), wsID, id, actorID); err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		if errors.Is(err, domain.ErrNotFound) {
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "policy not found"})
+			return
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+		return
+	}
+
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// GET /api/v1/webhooks
+func (h *APIHandler) ListWebhooks(w http.ResponseWriter, r *http.Request) {
+	wsID, _ := principalIdentity(r)
+	if wsID == uuid.Nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "unauthorized"})
+		return
+	}
+
+	hooks, err := h.webhookDispatcher.ListWebhooks(r.Context(), wsID)
+	if err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+		return
+	}
+	if hooks == nil {
+		hooks = []domain.Webhook{}
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"webhooks": hooks})
+}
+
+// DELETE /api/v1/webhooks/{id}
+func (h *APIHandler) DeleteWebhook(w http.ResponseWriter, r *http.Request) {
+	wsID, _ := principalIdentity(r)
+	if wsID == uuid.Nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "unauthorized"})
+		return
+	}
+
+	id, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		http.Error(w, `{"error":"invalid webhook id"}`, http.StatusBadRequest)
+		return
+	}
+
+	if err := h.webhookDispatcher.DeleteWebhook(r.Context(), wsID, id); err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		if errors.Is(err, domain.ErrNotFound) {
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "webhook not found"})
 			return
 		}
 		w.WriteHeader(http.StatusInternalServerError)

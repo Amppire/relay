@@ -42,7 +42,7 @@ func RunServer(cfg Config) error {
 		cfg.DefaultBaseURL = fmt.Sprintf("http://localhost:%s", cfg.Port)
 	}
 
-	repo, err := db.NewSQLiteRepository(cfg.DBPath)
+	repo, err := db.NewRepository(cfg.DBPath)
 	if err != nil {
 		return fmt.Errorf("init db repository: %w", err)
 	}
@@ -60,11 +60,11 @@ func RunServer(cfg Config) error {
 	auditService := services.NewAuditService(repo)
 	sessionService := services.NewSessionService(repo)
 
-	diskStore, err := storage.NewLocalDiskStore("data/storage")
+	objectStore, err := storage.NewObjectStoreFromEnv("data/storage")
 	if err != nil {
-		return fmt.Errorf("init disk store: %w", err)
+		return fmt.Errorf("init object store: %w", err)
 	}
-	fileService := services.NewFileService(repo, diskStore, cfg.DefaultBaseURL)
+	fileService := services.NewFileService(repo, objectStore, cfg.DefaultBaseURL)
 	requestService := services.NewRequestService(repo, cfg.DefaultBaseURL)
 	webhookDispatcher := services.NewWebhookDispatcher(repo)
 
@@ -75,6 +75,7 @@ func RunServer(cfg Config) error {
 		fileService, requestService, webhookDispatcher,
 		authService, auditService, sessionService,
 	)
+	apiHandler.SetOIDCService(services.NewOIDCServiceFromEnv())
 
 	r := chi.NewRouter()
 	r.Use(security.PreservePeerIP)
@@ -105,9 +106,17 @@ func RunServer(cfg Config) error {
 		r.Post("/auth/logout", apiHandler.Logout)
 		r.Get("/auth/me", apiHandler.Me)
 
+		// OIDC / SSO endpoints
+		r.Get("/auth/oidc/providers", apiHandler.ListOIDCProviders)
+		r.With(loginLimiter.Middleware).Get("/auth/oidc/{provider}/login", apiHandler.OIDCLogin)
+		r.With(loginLimiter.Middleware).Get("/auth/oidc/{provider}/callback", apiHandler.OIDCCallback)
+
 		// Link creation & management
 		r.With(authMw.RequireScope("link:read")).Get("/links", apiHandler.ListLinks)
 		r.Post("/links", apiHandler.CreateLink)
+		r.With(authMw.RequireScope("link:read")).Get("/links/{id}", apiHandler.GetLink)
+		r.With(authMw.RequireScope("link:write")).Patch("/links/{id}", apiHandler.UpdateLink)
+		r.With(authMw.RequireScope("link:read")).Get("/links/{id}/stats", apiHandler.GetLinkStats)
 		r.With(authMw.RequireScope("link:write")).Delete("/links/{id}", apiHandler.DeleteLink)
 
 		// Paste creation
@@ -125,10 +134,15 @@ func RunServer(cfg Config) error {
 		// Access Policies & Webhooks
 		r.With(authMw.RequireScope("policy:write")).Post("/policies", apiHandler.CreatePolicy)
 		r.With(authMw.RequireScope("policy:read")).Get("/policies", apiHandler.ListPolicies)
+		r.With(authMw.RequireScope("policy:write")).Delete("/policies/{id}", apiHandler.DeletePolicy)
 		r.With(authMw.RequireScope("webhook:write")).Post("/webhooks", apiHandler.CreateWebhook)
+		r.With(authMw.RequireScope("webhook:read")).Get("/webhooks", apiHandler.ListWebhooks)
+		r.With(authMw.RequireScope("webhook:write")).Delete("/webhooks/{id}", apiHandler.DeleteWebhook)
 
 		// API Keys management
+		r.With(authMw.RequireScope("api_key:read")).Get("/api-keys", apiHandler.ListAPIKeys)
 		r.With(authMw.RequireScope("api_key:write")).Post("/api-keys", apiHandler.CreateAPIKey)
+		r.With(authMw.RequireScope("api_key:write")).Delete("/api-keys/{id}", apiHandler.RevokeAPIKey)
 
 		// Audit logs
 		r.With(authMw.RequireScope("audit:read")).Get("/audit", apiHandler.ListAuditLogs)
