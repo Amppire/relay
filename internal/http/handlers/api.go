@@ -7,7 +7,10 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"log/slog"
+	"mime"
 	"net/http"
+	"path/filepath"
 	"strings"
 
 	"github.com/go-chi/chi/v5"
@@ -15,7 +18,84 @@ import (
 	"github.com/relay/relay/internal/core/domain"
 	"github.com/relay/relay/internal/core/services"
 	"github.com/relay/relay/internal/http/middleware"
+	"github.com/relay/relay/internal/platform/security"
 )
+
+func principalIdentity(r *http.Request) (uuid.UUID, *uuid.UUID) {
+	if sess := middleware.GetSessionFromContext(r.Context()); sess != nil {
+		uid := sess.UserID
+		return sess.WorkspaceID, &uid
+	}
+	if apiKey := middleware.GetAPIKeyFromContext(r.Context()); apiKey != nil {
+		kid := apiKey.ID
+		return apiKey.WorkspaceID, &kid
+	}
+	return uuid.Nil, nil
+}
+
+// authorizedWorkspaceForCreate returns the workspace and actor for resource creation.
+// Anonymous callers (no credentials presented) are permitted and fall back to the default workspace.
+// If credentials were presented (Authorization header or session cookie) but no principal resolved,
+// statusCode is 401 Unauthorized. If authenticated without any required scope, statusCode is 403 Forbidden.
+func authorizedWorkspaceForCreate(r *http.Request, requiredScopes ...string) (uuid.UUID, *uuid.UUID, string, int) {
+	if sess := middleware.GetSessionFromContext(r.Context()); sess != nil {
+		allowed := false
+		for _, scope := range requiredScopes {
+			if domain.RoleHasScope(sess.Role, scope) {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			return uuid.Nil, nil, "user", http.StatusForbidden
+		}
+		uid := sess.UserID
+		return sess.WorkspaceID, &uid, "user", 0
+	}
+	if apiKey := middleware.GetAPIKeyFromContext(r.Context()); apiKey != nil {
+		allowed := false
+		for _, scope := range requiredScopes {
+			if apiKey.HasScope(scope) {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			return uuid.Nil, nil, "api_key", http.StatusForbidden
+		}
+		kid := apiKey.ID
+		return apiKey.WorkspaceID, &kid, "api_key", 0
+	}
+	if r.Header.Get("Authorization") != "" {
+		return uuid.Nil, nil, "api_key", http.StatusUnauthorized
+	}
+	if c, err := r.Cookie(middleware.SessionCookieName); err == nil && c.Value != "" {
+		return uuid.Nil, nil, "user", http.StatusUnauthorized
+	}
+	return uuid.Nil, nil, "anonymous", 0
+}
+
+func writeCreateAuthError(w http.ResponseWriter, statusCode int, forbiddenMsg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(statusCode)
+	if statusCode == http.StatusUnauthorized {
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "unauthorized: invalid or expired credentials"})
+		return
+	}
+	_ = json.NewEncoder(w).Encode(map[string]string{"error": forbiddenMsg})
+}
+
+func isJSONContentType(r *http.Request) bool {
+	ct := r.Header.Get("Content-Type")
+	if ct == "" {
+		return false
+	}
+	mediaType, _, err := mime.ParseMediaType(ct)
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(mediaType, "application/json")
+}
 
 type APIHandler struct {
 	linkService       *services.LinkService
@@ -27,6 +107,7 @@ type APIHandler struct {
 	webhookDispatcher *services.WebhookDispatcher
 	authService       *services.AuthService
 	auditService      *services.AuditService
+	sessionService    *services.SessionService
 }
 
 func NewAPIHandler(
@@ -39,6 +120,7 @@ func NewAPIHandler(
 	webhookDispatcher *services.WebhookDispatcher,
 	authService *services.AuthService,
 	auditService *services.AuditService,
+	sessionService *services.SessionService,
 ) *APIHandler {
 	return &APIHandler{
 		linkService:       linkService,
@@ -50,19 +132,36 @@ func NewAPIHandler(
 		webhookDispatcher: webhookDispatcher,
 		authService:       authService,
 		auditService:      auditService,
+		sessionService:    sessionService,
 	}
 }
 
 // POST /api/v1/links
 func (h *APIHandler) CreateLink(w http.ResponseWriter, r *http.Request) {
+	wsID, _, _, statusCode := authorizedWorkspaceForCreate(r, "link:write", "link:create")
+	if statusCode != 0 {
+		writeCreateAuthError(w, statusCode, "forbidden: insufficient scope to create links")
+		return
+	}
+
 	var req services.CreateLinkRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, `{"error":"invalid json body"}`, http.StatusBadRequest)
 		return
 	}
 
+	if wsID != uuid.Nil {
+		req.WorkspaceID = wsID
+	}
+
 	resp, err := h.linkService.CreateRedirect(r.Context(), req)
 	if err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		if errors.Is(err, security.ErrSSRFBlocked) || errors.Is(err, security.ErrInvalidDestinationURL) {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+			return
+		}
 		if errors.Is(err, domain.ErrAlreadyExists) {
 			w.WriteHeader(http.StatusConflict)
 			_ = json.NewEncoder(w).Encode(map[string]string{"error": "slug already in use"})
@@ -80,18 +179,20 @@ func (h *APIHandler) CreateLink(w http.ResponseWriter, r *http.Request) {
 
 // POST /api/v1/pastes
 func (h *APIHandler) CreatePaste(w http.ResponseWriter, r *http.Request) {
+	wsID, actorID, actorType, statusCode := authorizedWorkspaceForCreate(r, "paste:write")
+	if statusCode != 0 {
+		writeCreateAuthError(w, statusCode, "forbidden: insufficient scope to create pastes")
+		return
+	}
+
 	var req services.CreatePasteRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, `{"error":"invalid json body"}`, http.StatusBadRequest)
 		return
 	}
 
-	var actorID *uuid.UUID
-	actorType := "anonymous"
-
-	if apiKey := middleware.GetAPIKeyFromContext(r.Context()); apiKey != nil {
-		actorID = &apiKey.ID
-		actorType = "api_key"
+	if wsID != uuid.Nil {
+		req.WorkspaceID = wsID
 	}
 
 	resp, err := h.pasteService.CreatePaste(r.Context(), req, actorID, actorType)
@@ -118,18 +219,20 @@ func (h *APIHandler) CreatePaste(w http.ResponseWriter, r *http.Request) {
 
 // POST /api/v1/secrets
 func (h *APIHandler) CreateSecret(w http.ResponseWriter, r *http.Request) {
+	wsID, actorID, actorType, statusCode := authorizedWorkspaceForCreate(r, "secret:write")
+	if statusCode != 0 {
+		writeCreateAuthError(w, statusCode, "forbidden: insufficient scope to create secrets")
+		return
+	}
+
 	var req services.CreateSecretRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, `{"error":"invalid json body"}`, http.StatusBadRequest)
 		return
 	}
 
-	var actorID *uuid.UUID
-	actorType := "anonymous"
-
-	if apiKey := middleware.GetAPIKeyFromContext(r.Context()); apiKey != nil {
-		actorID = &apiKey.ID
-		actorType = "api_key"
+	if wsID != uuid.Nil {
+		req.WorkspaceID = wsID
 	}
 
 	resp, err := h.secretService.CreateSecret(r.Context(), req, actorID, actorType)
@@ -274,19 +377,69 @@ func (h *APIHandler) GetPasteHandler(w http.ResponseWriter, r *http.Request) {
 
 // POST /api/v1/api-keys
 func (h *APIHandler) CreateAPIKey(w http.ResponseWriter, r *http.Request) {
+	wsID, actorID := principalIdentity(r)
+	if wsID == uuid.Nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "unauthorized"})
+		return
+	}
+
 	var req services.CreateAPIKeyRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, `{"error":"invalid json body"}`, http.StatusBadRequest)
 		return
 	}
 
-	var actorID *uuid.UUID
-	if apiKey := middleware.GetAPIKeyFromContext(r.Context()); apiKey != nil {
-		actorID = &apiKey.ID
+	for _, scope := range req.Scopes {
+		if !domain.IsValidScope(scope) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "invalid scope format: scopes cannot contain commas or whitespace"})
+			return
+		}
 	}
+
+	// Restrict child key scopes so callers cannot mint keys with broader authority than their own
+	if sess := middleware.GetSessionFromContext(r.Context()); sess != nil {
+		if sess.Role != domain.RoleOwner && sess.Role != domain.RoleAdmin {
+			if len(req.Scopes) == 0 {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusForbidden)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "forbidden: explicit scopes required for non-admin roles"})
+				return
+			}
+			for _, scope := range req.Scopes {
+				if scope == "*" || !domain.RoleHasScope(sess.Role, scope) {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusForbidden)
+					_ = json.NewEncoder(w).Encode(map[string]string{"error": "forbidden: requested scope exceeds caller role permissions"})
+					return
+				}
+			}
+		}
+	} else if callerKey := middleware.GetAPIKeyFromContext(r.Context()); callerKey != nil {
+		if len(req.Scopes) == 0 {
+			// Default to caller's own scopes instead of escalating to "*"
+			req.Scopes = append([]string(nil), callerKey.Scopes...)
+		} else {
+			for _, scope := range req.Scopes {
+				if !callerKey.CoversScope(scope) {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusForbidden)
+					_ = json.NewEncoder(w).Encode(map[string]string{"error": "forbidden: requested scope exceeds calling API key permissions"})
+					return
+				}
+			}
+		}
+	}
+
+	// Always derive workspace from the authenticated principal
+	req.WorkspaceID = wsID
 
 	resp, err := h.authService.GenerateAPIKey(r.Context(), req, actorID)
 	if err != nil {
+		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusInternalServerError)
 		_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
 		return
@@ -305,9 +458,9 @@ func (h *APIHandler) CreatePolicy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var actorID *uuid.UUID
-	if apiKey := middleware.GetAPIKeyFromContext(r.Context()); apiKey != nil {
-		actorID = &apiKey.ID
+	wsID, actorID := principalIdentity(r)
+	if wsID != uuid.Nil {
+		req.WorkspaceID = &wsID
 	}
 
 	policy, err := h.policyService.CreatePolicy(r.Context(), req, actorID)
@@ -324,7 +477,8 @@ func (h *APIHandler) CreatePolicy(w http.ResponseWriter, r *http.Request) {
 
 // GET /api/v1/policies
 func (h *APIHandler) ListPolicies(w http.ResponseWriter, r *http.Request) {
-	policies, err := h.policyService.ListPolicies(r.Context(), uuid.Nil)
+	wsID, _ := principalIdentity(r)
+	policies, err := h.policyService.ListPolicies(r.Context(), wsID)
 	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
 		_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
@@ -337,17 +491,19 @@ func (h *APIHandler) ListPolicies(w http.ResponseWriter, r *http.Request) {
 
 // POST /api/v1/files (multipart or binary encrypted stream)
 func (h *APIHandler) UploadFile(w http.ResponseWriter, r *http.Request) {
+	wsID, actorID, _, statusCode := authorizedWorkspaceForCreate(r, "file:write")
+	if statusCode != 0 {
+		writeCreateAuthError(w, statusCode, "forbidden: insufficient scope to upload files")
+		return
+	}
+
 	filename := r.Header.Get("X-Relay-Filename")
 	if filename == "" {
 		filename = "encrypted.bin"
 	}
 
-	var actorID *uuid.UUID
-	if apiKey := middleware.GetAPIKeyFromContext(r.Context()); apiKey != nil {
-		actorID = &apiKey.ID
-	}
-
 	link, shareURL, err := h.fileService.UploadEncryptedFile(r.Context(), services.CreateFileRequest{
+		WorkspaceID: wsID,
 		Filename:    filename,
 		ContentType: r.Header.Get("Content-Type"),
 	}, r.Body, actorID)
@@ -391,7 +547,17 @@ func (h *APIHandler) DownloadFile(w http.ResponseWriter, r *http.Request) {
 	}
 	defer rc.Close()
 
-	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"%s\"", fileMeta.Filename))
+	safeFilename := filepath.Base(fileMeta.Filename)
+	safeFilename = strings.ReplaceAll(safeFilename, "\"", "")
+	safeFilename = strings.ReplaceAll(safeFilename, "\r", "")
+	safeFilename = strings.ReplaceAll(safeFilename, "\n", "")
+	if safeFilename == "" || safeFilename == "." {
+		safeFilename = "download.bin"
+	}
+
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"%s\"", safeFilename))
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Relay-Checksum", fileMeta.SHA256Hash)
 	w.WriteHeader(http.StatusOK)
 	_, _ = io.Copy(w, rc)
@@ -399,15 +565,20 @@ func (h *APIHandler) DownloadFile(w http.ResponseWriter, r *http.Request) {
 
 // POST /api/v1/requests (create request portal)
 func (h *APIHandler) CreateRequestPortal(w http.ResponseWriter, r *http.Request) {
+	wsID, actorID, _, statusCode := authorizedWorkspaceForCreate(r, "request:write")
+	if statusCode != 0 {
+		writeCreateAuthError(w, statusCode, "forbidden: insufficient scope to create request portals")
+		return
+	}
+
 	var input services.CreateRequestPortalInput
 	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
 		http.Error(w, `{"error":"invalid json body"}`, http.StatusBadRequest)
 		return
 	}
 
-	var actorID *uuid.UUID
-	if apiKey := middleware.GetAPIKeyFromContext(r.Context()); apiKey != nil {
-		actorID = &apiKey.ID
+	if wsID != uuid.Nil {
+		input.WorkspaceID = wsID
 	}
 
 	url, err := h.requestService.CreatePortal(r.Context(), input, actorID)
@@ -468,8 +639,18 @@ func (h *APIHandler) CreateWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if wsID, _ := principalIdentity(r); wsID != uuid.Nil {
+		req.WorkspaceID = &wsID
+	}
+
 	wh, err := h.webhookDispatcher.RegisterWebhook(r.Context(), req)
 	if err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		if errors.Is(err, security.ErrSSRFBlocked) || errors.Is(err, security.ErrInvalidDestinationURL) {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+			return
+		}
 		w.WriteHeader(http.StatusInternalServerError)
 		_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
 		return
@@ -482,7 +663,8 @@ func (h *APIHandler) CreateWebhook(w http.ResponseWriter, r *http.Request) {
 
 // GET /api/v1/audit
 func (h *APIHandler) ListAuditLogs(w http.ResponseWriter, r *http.Request) {
-	events, err := h.auditService.ListEvents(r.Context(), uuid.Nil, 50)
+	wsID, _ := principalIdentity(r)
+	events, err := h.auditService.ListEvents(r.Context(), wsID, 50)
 	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
 		_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
@@ -544,4 +726,185 @@ func (h *APIHandler) HealthLive(w http.ResponseWriter, r *http.Request) {
 func (h *APIHandler) HealthReady(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(`{"status":"ready"}`))
+}
+
+// POST /api/v1/auth/register
+func (h *APIHandler) Register(w http.ResponseWriter, r *http.Request) {
+	if !isJSONContentType(r) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnsupportedMediaType)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "content-type must be application/json"})
+		return
+	}
+
+	var req services.RegisterRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, `{"error":"invalid json body"}`, http.StatusBadRequest)
+		return
+	}
+
+	user, sess, rawToken, err := h.sessionService.Register(r.Context(), req, r.RemoteAddr, r.UserAgent())
+	if err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		if errors.Is(err, domain.ErrValidation) {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": strings.TrimPrefix(err.Error(), domain.ErrValidation.Error()+": ")})
+			return
+		}
+		if errors.Is(err, domain.ErrRegistrationFailed) {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "registration failed"})
+			return
+		}
+		slog.Error("user registration failed", "err", err)
+		w.WriteHeader(http.StatusInternalServerError)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "internal server error"})
+		return
+	}
+
+	var csrfToken string
+	if sess != nil {
+		middleware.SetSessionCookie(w, r, rawToken, sess.ExpiresAt)
+		csrfToken = sess.CSRFToken
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusCreated)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"user":       user,
+		"csrf_token": csrfToken,
+	})
+}
+
+// POST /api/v1/auth/login
+func (h *APIHandler) Login(w http.ResponseWriter, r *http.Request) {
+	if !isJSONContentType(r) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnsupportedMediaType)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "content-type must be application/json"})
+		return
+	}
+
+	var req services.LoginRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, `{"error":"invalid json body"}`, http.StatusBadRequest)
+		return
+	}
+
+	sess, rawToken, user, err := h.sessionService.Login(r.Context(), req.Email, req.Password, r.RemoteAddr, r.UserAgent())
+	if err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		if errors.Is(err, domain.ErrInvalidPassword) {
+			w.WriteHeader(http.StatusUnauthorized)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "invalid email or password"})
+			return
+		}
+		slog.Error("user login failed", "err", err)
+		w.WriteHeader(http.StatusInternalServerError)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "authentication failed"})
+		return
+	}
+
+	middleware.SetSessionCookie(w, r, rawToken, sess.ExpiresAt)
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"user":       user,
+		"csrf_token": sess.CSRFToken,
+	})
+}
+
+// POST /api/v1/auth/logout
+func (h *APIHandler) Logout(w http.ResponseWriter, r *http.Request) {
+	sess := middleware.GetSessionFromContext(r.Context())
+	if sess != nil {
+		if err := h.sessionService.Logout(r.Context(), sess.ID); err != nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusInternalServerError)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "failed to revoke session"})
+			return
+		}
+	}
+
+	middleware.ClearSessionCookie(w, r)
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]string{"status": "logged_out"})
+}
+
+// GET /api/v1/auth/me
+func (h *APIHandler) Me(w http.ResponseWriter, r *http.Request) {
+	user := middleware.GetUserFromContext(r.Context())
+	sess := middleware.GetSessionFromContext(r.Context())
+	if user == nil || sess == nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "unauthorized"})
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"user":         user,
+		"workspace_id": sess.WorkspaceID,
+		"csrf_token":   sess.CSRFToken,
+		"expires_at":   sess.ExpiresAt,
+	})
+}
+
+// GET /api/v1/links
+func (h *APIHandler) ListLinks(w http.ResponseWriter, r *http.Request) {
+	wsID, _ := principalIdentity(r)
+	if wsID == uuid.Nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "unauthorized"})
+		return
+	}
+
+	links, err := h.linkService.ListLinks(r.Context(), wsID)
+	if err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+		return
+	}
+
+	if links == nil {
+		links = []domain.LinkItem{}
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(links)
+}
+
+// DELETE /api/v1/links/{id}
+func (h *APIHandler) DeleteLink(w http.ResponseWriter, r *http.Request) {
+	wsID, _ := principalIdentity(r)
+	if wsID == uuid.Nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "unauthorized"})
+		return
+	}
+
+	idStr := chi.URLParam(r, "id")
+	id, err := uuid.Parse(idStr)
+	if err != nil {
+		http.Error(w, `{"error":"invalid link id"}`, http.StatusBadRequest)
+		return
+	}
+
+	if err := h.linkService.DeleteLink(r.Context(), wsID, id); err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		if errors.Is(err, domain.ErrNotFound) {
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "link not found"})
+			return
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+		return
+	}
+
+	w.WriteHeader(http.StatusNoContent)
 }

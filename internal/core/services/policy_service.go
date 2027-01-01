@@ -8,6 +8,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/relay/relay/internal/core/domain"
 	"github.com/relay/relay/internal/core/ports"
+	"github.com/relay/relay/internal/platform/telemetry"
 )
 
 type CreatePolicyRequest struct {
@@ -114,6 +115,7 @@ func (s *PolicyService) EvaluateAccess(ctx context.Context, resource *domain.Res
 	}
 
 	if decision == domain.DecisionDeny {
+		telemetry.DefaultMetrics.IncPolicyDecisions(true)
 		// Log policy denial
 		_ = s.repo.RecordAuditEvent(ctx, &domain.AuditEvent{
 			ID:          uuid.New(),
@@ -131,5 +133,6 @@ func (s *PolicyService) EvaluateAccess(ctx context.Context, resource *domain.Res
 		return false, reason, domain.ErrPolicyDenied
 	}
 
+	telemetry.DefaultMetrics.IncPolicyDecisions(false)
 	return true, reason, nil
 }

@@ -18,7 +18,9 @@ import (
 	"github.com/relay/relay/internal/platform/analytics"
 	"github.com/relay/relay/internal/platform/cache"
 	"github.com/relay/relay/internal/platform/db"
+	"github.com/relay/relay/internal/platform/security"
 	"github.com/relay/relay/internal/platform/storage"
+	"github.com/relay/relay/internal/platform/telemetry"
 )
 
 type Config struct {
@@ -56,6 +58,7 @@ func RunServer(cfg Config) error {
 	secretService := services.NewSecretService(repo, cfg.DefaultBaseURL)
 	authService := services.NewAuthService(repo)
 	auditService := services.NewAuditService(repo)
+	sessionService := services.NewSessionService(repo)
 
 	diskStore, err := storage.NewLocalDiskStore("data/storage")
 	if err != nil {
@@ -66,36 +69,57 @@ func RunServer(cfg Config) error {
 	webhookDispatcher := services.NewWebhookDispatcher(repo)
 
 	authMw := middleware.NewAuthMiddleware(authService)
+	sessionMw := middleware.NewSessionMiddleware(sessionService)
 	apiHandler := handlers.NewAPIHandler(
 		linkService, pasteService, secretService, policyService,
 		fileService, requestService, webhookDispatcher,
-		authService, auditService,
+		authService, auditService, sessionService,
 	)
 
 	r := chi.NewRouter()
+	r.Use(security.PreservePeerIP)
+	r.Use(telemetry.DefaultMetrics.Middleware)
 	r.Use(chiMiddleware.RequestID)
 	r.Use(chiMiddleware.RealIP)
 	r.Use(chiMiddleware.Recoverer)
+	r.Use(security.CORSMiddleware)
+	r.Use(security.SecurityHeadersMiddleware)
+	r.Use(sessionMw.LoadSession)
 
-	// Health probes
+	// Health probes & Prometheus Metrics
 	r.Get("/health/live", apiHandler.HealthLive)
 	r.Get("/health/ready", apiHandler.HealthReady)
+	r.Get("/metrics", telemetry.DefaultMetrics.Handler())
+
+	loginLimiter := security.NewRateLimiter(15, 1*time.Minute)
+	registerLimiter := security.NewRateLimiter(10, 1*time.Minute)
 
 	// API routes
 	r.Route("/api/v1", func(r chi.Router) {
-		// Public or API-key authenticated link creation
-		r.With(authMw.OptionalAuth).Post("/links", apiHandler.CreateLink)
+		r.Use(authMw.OptionalAuth)
+		r.Use(sessionMw.CSRFProtection)
+
+		// Session auth endpoints with rate limiting
+		r.With(registerLimiter.Middleware).Post("/auth/register", apiHandler.Register)
+		r.With(loginLimiter.Middleware).Post("/auth/login", apiHandler.Login)
+		r.Post("/auth/logout", apiHandler.Logout)
+		r.Get("/auth/me", apiHandler.Me)
+
+		// Link creation & management
+		r.With(authMw.RequireScope("link:read")).Get("/links", apiHandler.ListLinks)
+		r.Post("/links", apiHandler.CreateLink)
+		r.With(authMw.RequireScope("link:write")).Delete("/links/{id}", apiHandler.DeleteLink)
 
 		// Paste creation
-		r.With(authMw.OptionalAuth).Post("/pastes", apiHandler.CreatePaste)
+		r.Post("/pastes", apiHandler.CreatePaste)
 
 		// Zero-knowledge secret creation & payload burn
-		r.With(authMw.OptionalAuth).Post("/secrets", apiHandler.CreateSecret)
-		r.With(authMw.OptionalAuth).Get("/secrets/{slug}", apiHandler.GetSecretPayload)
+		r.Post("/secrets", apiHandler.CreateSecret)
+		r.Get("/secrets/{slug}", apiHandler.GetSecretPayload)
 
 		// Encrypted Files & Asymmetric Requests
-		r.With(authMw.OptionalAuth).Post("/files", apiHandler.UploadFile)
-		r.With(authMw.OptionalAuth).Post("/requests", apiHandler.CreateRequestPortal)
+		r.Post("/files", apiHandler.UploadFile)
+		r.Post("/requests", apiHandler.CreateRequestPortal)
 		r.Post("/requests/{slug}/fulfill", apiHandler.FulfillRequest)
 
 		// Access Policies & Webhooks
@@ -104,7 +128,7 @@ func RunServer(cfg Config) error {
 		r.With(authMw.RequireScope("webhook:write")).Post("/webhooks", apiHandler.CreateWebhook)
 
 		// API Keys management
-		r.Post("/api-keys", apiHandler.CreateAPIKey)
+		r.With(authMw.RequireScope("api_key:write")).Post("/api-keys", apiHandler.CreateAPIKey)
 
 		// Audit logs
 		r.With(authMw.RequireScope("audit:read")).Get("/audit", apiHandler.ListAuditLogs)

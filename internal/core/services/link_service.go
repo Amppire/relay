@@ -11,9 +11,12 @@ import (
 	"github.com/google/uuid"
 	"github.com/relay/relay/internal/core/domain"
 	"github.com/relay/relay/internal/core/ports"
+	"github.com/relay/relay/internal/platform/security"
+	"github.com/relay/relay/internal/platform/telemetry"
 )
 
 type CreateLinkRequest struct {
+	WorkspaceID    uuid.UUID  `json:"-"`
 	DestinationURL string     `json:"destination_url"`
 	Slug           string     `json:"slug,omitempty"`
 	Hostname       string     `json:"hostname,omitempty"`
@@ -55,12 +58,21 @@ func NewLinkService(repo ports.Repository, policyService *PolicyService, cache p
 
 func (s *LinkService) CreateRedirect(ctx context.Context, req CreateLinkRequest) (*CreateLinkResponse, error) {
 	if req.DestinationURL == "" {
-		return nil, fmt.Errorf("destination_url cannot be empty")
+		return nil, fmt.Errorf("%w: destination_url cannot be empty", security.ErrInvalidDestinationURL)
+	}
+
+	if err := security.ValidateDestinationURL(ctx, req.DestinationURL); err != nil {
+		return nil, fmt.Errorf("invalid destination: %w", err)
 	}
 
 	ws, defaultDomain, err := s.repo.GetOrCreateDefaultWorkspace(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("resolve workspace: %w", err)
+	}
+
+	workspaceID := ws.ID
+	if req.WorkspaceID != uuid.Nil {
+		workspaceID = req.WorkspaceID
 	}
 
 	domainID := defaultDomain.ID
@@ -91,7 +103,7 @@ func (s *LinkService) CreateRedirect(ctx context.Context, req CreateLinkRequest)
 
 	res := &domain.Resource{
 		ID:          resourceID,
-		WorkspaceID: ws.ID,
+		WorkspaceID: workspaceID,
 		PolicyID:    req.PolicyID,
 		Type:        domain.ResourceTypeRedirect,
 		Status:      domain.StatusActive,
@@ -119,18 +131,23 @@ func (s *LinkService) CreateRedirect(ctx context.Context, req CreateLinkRequest)
 		FallbackURL:   req.FallbackURL,
 	}
 
+	cacheKey := fmt.Sprintf("%s:%s", domainID.String(), slug)
+	var preCreateGen uint64
+	if s.cache != nil {
+		preCreateGen = s.cache.Generation(ctx, cacheKey)
+	}
+
 	if err := s.repo.CreateRedirectLink(ctx, res, link, redir); err != nil {
 		return nil, err
 	}
 
-	// Warm cache
+	// Warm cache only if no concurrent invalidation occurred since before insert
 	if s.cache != nil {
-		cacheKey := fmt.Sprintf("%s:%s", domainID.String(), slug)
-		s.cache.Set(ctx, cacheKey, &ports.ResolvedRedirect{
+		s.cache.SetIfGeneration(ctx, cacheKey, &ports.ResolvedRedirect{
 			Resource: res,
 			Link:     link,
 			Redirect: redir,
-		})
+		}, preCreateGen)
 	}
 
 	fullURL := fmt.Sprintf("%s/%s", s.defaultBaseURL, slug)
@@ -165,18 +182,23 @@ func (s *LinkService) ResolveAndTrack(ctx context.Context, hostname, slug string
 	}
 
 	if !hit {
+		var preLookupGen uint64
+		if s.cache != nil {
+			preLookupGen = s.cache.Generation(ctx, cacheKey)
+		}
 		resolved, err = s.repo.ResolveLink(ctx, d.ID, slug)
 		if err != nil {
 			return "", 0, err
 		}
 		if s.cache != nil {
-			s.cache.Set(ctx, cacheKey, resolved)
+			s.cache.SetIfGeneration(ctx, cacheKey, resolved, preLookupGen)
 		}
 	}
 
 	now := time.Now().UTC()
 	if err := resolved.Resource.IsAccessible(now); err != nil {
 		if resolved.Redirect.FallbackURL != nil {
+			telemetry.DefaultMetrics.IncRedirects()
 			return *resolved.Redirect.FallbackURL, 302, nil
 		}
 		return "", 0, err
@@ -192,6 +214,7 @@ func (s *LinkService) ResolveAndTrack(ctx context.Context, hostname, slug string
 		allowed, _, err := s.policyService.EvaluateAccess(ctx, resolved.Resource, evalCtx)
 		if !allowed || err != nil {
 			if resolved.Redirect.FallbackURL != nil {
+				telemetry.DefaultMetrics.IncRedirects()
 				return *resolved.Redirect.FallbackURL, 302, nil
 			}
 			return "", 0, domain.ErrPolicyDenied
@@ -200,6 +223,7 @@ func (s *LinkService) ResolveAndTrack(ctx context.Context, hostname, slug string
 
 	// Increment access count asynchronously or atomically
 	_ = s.repo.IncrementAccessCount(ctx, resolved.Resource.ID)
+	telemetry.DefaultMetrics.IncRedirects()
 
 	// Async analytics
 	if s.analyticsBuffer != nil {
@@ -224,6 +248,22 @@ func (s *LinkService) ResolveAndTrack(ctx context.Context, hostname, slug string
 	}
 
 	return dest, resolved.Redirect.RedirectCode, nil
+}
+
+func (s *LinkService) ListLinks(ctx context.Context, workspaceID uuid.UUID) ([]domain.LinkItem, error) {
+	return s.repo.ListLinks(ctx, workspaceID)
+}
+
+func (s *LinkService) DeleteLink(ctx context.Context, workspaceID, linkID uuid.UUID) error {
+	domainID, slug, err := s.repo.DeleteLink(ctx, workspaceID, linkID)
+	if err != nil {
+		return err
+	}
+	if s.cache != nil && domainID != uuid.Nil && slug != "" {
+		cacheKey := fmt.Sprintf("%s:%s", domainID.String(), slug)
+		s.cache.Delete(ctx, cacheKey)
+	}
+	return nil
 }
 
 func generateRandomSlug(n int) string {

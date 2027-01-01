@@ -17,6 +17,7 @@ import (
 )
 
 type CreateFileRequest struct {
+	WorkspaceID      uuid.UUID  `json:"-"`
 	Filename         string     `json:"filename"`
 	ContentType      string     `json:"content_type"`
 	Nonce            []byte     `json:"-"`
@@ -47,6 +48,11 @@ func (s *FileService) UploadEncryptedFile(ctx context.Context, req CreateFileReq
 		return nil, "", err
 	}
 
+	workspaceID := ws.ID
+	if req.WorkspaceID != uuid.Nil {
+		workspaceID = req.WorkspaceID
+	}
+
 	slug := req.Slug
 	if slug == "" {
 		slug = generateRandomSlug(8)
@@ -54,7 +60,7 @@ func (s *FileService) UploadEncryptedFile(ctx context.Context, req CreateFileReq
 
 	resID := uuid.New()
 	linkID := uuid.New()
-	storageKey := fmt.Sprintf("files/%s/%s", ws.ID.String(), resID.String())
+	storageKey := fmt.Sprintf("files/%s/%s", workspaceID.String(), resID.String())
 
 	// Pipe to hash and storage
 	hasher := sha256.New()
@@ -81,7 +87,7 @@ func (s *FileService) UploadEncryptedFile(ctx context.Context, req CreateFileReq
 
 	res := &domain.Resource{
 		ID:          resID,
-		WorkspaceID: ws.ID,
+		WorkspaceID: workspaceID,
 		CreatedBy:   actorID,
 		PolicyID:    req.PolicyID,
 		Type:        domain.ResourceTypeFile,

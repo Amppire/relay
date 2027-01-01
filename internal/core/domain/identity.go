@@ -25,6 +25,32 @@ const (
 	RoleAuditor Role = "auditor"
 )
 
+// RoleHasScope checks whether a workspace member role permits the requested scope.
+func RoleHasScope(role Role, requiredScope string) bool {
+	switch role {
+	case RoleOwner, RoleAdmin:
+		return true
+	case RoleEditor:
+		switch requiredScope {
+		case "link:read", "link:write", "link:create",
+			"paste:read", "paste:write",
+			"secret:read", "secret:write",
+			"file:read", "file:write",
+			"request:read", "request:write",
+			"policy:read", "policy:write",
+			"webhook:read", "webhook:write":
+			return true
+		}
+		return false
+	case RoleViewer:
+		return strings.HasSuffix(requiredScope, ":read") && requiredScope != "audit:read"
+	case RoleAuditor:
+		return requiredScope == "audit:read" || requiredScope == "policy:read" || requiredScope == "link:read"
+	default:
+		return false
+	}
+}
+
 type User struct {
 	ID        uuid.UUID `json:"id"`
 	Email     string    `json:"email"`
@@ -71,6 +97,39 @@ func (k *APIKey) HasScope(requiredScope string) bool {
 		}
 	}
 	return false
+}
+
+// IsValidScope checks that an individual scope string does not contain separators or whitespace.
+func IsValidScope(scope string) bool {
+	if scope == "" {
+		return false
+	}
+	return !strings.ContainsAny(scope, ", \t\r\n")
+}
+
+// CoversScope reports whether this key's authority is a superset of requestedScope,
+// preventing a child key from escalating beyond its parent key's permissions.
+func (k *APIKey) CoversScope(requestedScope string) bool {
+	if !IsValidScope(requestedScope) {
+		return false
+	}
+	for _, s := range k.Scopes {
+		if s == "*" {
+			return true
+		}
+	}
+	if requestedScope == "*" {
+		return false
+	}
+	if strings.HasSuffix(requestedScope, ":*") {
+		for _, s := range k.Scopes {
+			if s == requestedScope {
+				return true
+			}
+		}
+		return false
+	}
+	return k.HasScope(requestedScope)
 }
 
 func (k *APIKey) IsActive(now time.Time) bool {

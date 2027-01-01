@@ -2,9 +2,14 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 type Profile struct {
@@ -104,6 +109,78 @@ func ResolveTarget(flagEndpoint, flagToken string) (string, string) {
 	}
 
 	return endpoint, token
+}
+
+func isLoopbackHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "localhost" || strings.HasSuffix(h, ".localhost") {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	return false
+}
+
+func allowInsecureHTTPEnv() bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv("RELAY_ALLOW_INSECURE_HTTP")))
+	return v == "true" || v == "1" || v == "yes"
+}
+
+// ValidateAuthenticatedEndpoint refuses to transmit Bearer tokens over plaintext HTTP to non-loopback hosts
+// unless explicitly opted in via allowInsecureHTTP or RELAY_ALLOW_INSECURE_HTTP=true.
+func ValidateAuthenticatedEndpoint(rawURL string, allowInsecureHTTP bool) error {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return fmt.Errorf("invalid endpoint URL %q", rawURL)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	switch scheme {
+	case "https":
+		return nil
+	case "http":
+		if isLoopbackHost(u.Hostname()) || allowInsecureHTTP || allowInsecureHTTPEnv() {
+			return nil
+		}
+		return fmt.Errorf("refusing to send Bearer token over plaintext HTTP to remote host %q (use https:// or pass --allow-insecure-http / RELAY_ALLOW_INSECURE_HTTP=true)", u.Hostname())
+	default:
+		return fmt.Errorf("unsupported endpoint scheme %q (expected https or http)", u.Scheme)
+	}
+}
+
+// NewAuthenticatedHTTPClient returns an HTTP client that rejects HTTPS-to-HTTP redirect downgrades
+// and validates redirect destinations so Bearer tokens cannot be leaked over plaintext HTTP.
+func NewAuthenticatedHTTPClient(allowInsecureHTTP bool) *http.Client {
+	return &http.Client{
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			for _, prev := range via {
+				if strings.EqualFold(prev.URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+					return errors.New("refusing HTTPS-to-HTTP redirect downgrade on authenticated request")
+				}
+			}
+			if req.Header.Get("Authorization") != "" {
+				if err := ValidateAuthenticatedEndpoint(req.URL.String(), allowInsecureHTTP); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+	}
+}
+
+// DoCLIRequest sends an HTTP request, enforcing TLS and redirect downgrade protections whenever a Bearer token is attached.
+func DoCLIRequest(req *http.Request, token string, allowInsecureHTTP bool) (*http.Response, error) {
+	if token != "" {
+		if err := ValidateAuthenticatedEndpoint(req.URL.String(), allowInsecureHTTP); err != nil {
+			return nil, err
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		return NewAuthenticatedHTTPClient(allowInsecureHTTP).Do(req)
+	}
+	return http.DefaultClient.Do(req)
 }
 
 func runConfigCmd(args []string) {
