@@ -137,6 +137,9 @@ func postgresMigrationsFS() (fs.FS, error) {
 			return err
 		}
 		pgSQL := strings.ReplaceAll(string(raw), " BLOB", " BYTEA")
+		pgSQL = strings.ReplaceAll(pgSQL, "max_accesses INTEGER", "max_accesses BIGINT")
+		pgSQL = strings.ReplaceAll(pgSQL, "access_count INTEGER", "access_count BIGINT")
+		pgSQL = strings.ReplaceAll(pgSQL, "size_bytes INTEGER", "size_bytes BIGINT")
 		memFS[path] = &fstest.MapFile{Data: []byte(pgSQL)}
 		return nil
 	})

@@ -31,4 +31,13 @@ func TestPostgresMigrationsTransform(t *testing.T) {
 	if !strings.Contains(sqlText, " BYTEA") {
 		t.Fatalf("expected BYTEA column definitions in postgres migration")
 	}
+
+	rawInit, err := fs.ReadFile(pgFS, "migrations/00001_initial_schema.sql")
+	if err != nil {
+		t.Fatalf("read initial migration: %v", err)
+	}
+	initSQL := string(rawInit)
+	if !strings.Contains(initSQL, "max_accesses BIGINT") || !strings.Contains(initSQL, "access_count BIGINT") {
+		t.Fatalf("expected max_accesses and access_count to use BIGINT in postgres migration")
+	}
 }

@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -53,6 +55,7 @@ func RunServer(cfg Config) error {
 	defer analyticsWorker.Close()
 
 	policyService := services.NewPolicyService(repo, nil)
+	policyService.SetCache(memCache)
 	linkService := services.NewLinkService(repo, policyService, memCache, analyticsWorker, cfg.DefaultBaseURL)
 	pasteService := services.NewPasteService(repo, cfg.DefaultBaseURL)
 	secretService := services.NewSecretService(repo, cfg.DefaultBaseURL)
@@ -168,7 +171,7 @@ func RunServer(cfg Config) error {
 
 	serverErr := make(chan error, 1)
 	go func() {
-		logger.Info("Relay server starting", "addr", srv.Addr, "db", cfg.DBPath)
+		logger.Info("Relay server starting", "addr", srv.Addr, "db_backend", sanitizeDBLogTarget(cfg.DBPath))
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			serverErr <- err
 		}
@@ -186,4 +189,16 @@ func RunServer(cfg Config) error {
 		defer cancel()
 		return srv.Shutdown(ctx)
 	}
+}
+
+// sanitizeDBLogTarget strips credentials from database URLs before logging.
+func sanitizeDBLogTarget(dsn string) string {
+	lower := strings.ToLower(strings.TrimSpace(dsn))
+	if strings.HasPrefix(lower, "postgres://") || strings.HasPrefix(lower, "postgresql://") {
+		if u, err := url.Parse(dsn); err == nil && u.Host != "" {
+			return fmt.Sprintf("postgres (%s%s)", u.Host, u.Path)
+		}
+		return "postgres"
+	}
+	return "sqlite"
 }
