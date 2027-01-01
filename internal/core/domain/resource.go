@@ -116,8 +116,18 @@ type LinkItem struct {
 	Slug           string     `json:"slug"`
 	Type           string     `json:"type"`
 	DestinationURL string     `json:"destination_url,omitempty"`
+	Enabled        bool       `json:"enabled"`
 	AccessCount    int64      `json:"access_count"`
 	MaxAccesses    *int64     `json:"max_accesses,omitempty"`
 	ExpiresAt      *time.Time `json:"expires_at,omitempty"`
 	CreatedAt      time.Time  `json:"created_at"`
+}
+
+type LinkPatch struct {
+	DestinationURL *string
+	Enabled        *bool
+	ExpiresAt      *time.Time
+	ClearExpiresAt bool
+	MaxAccesses    *int64
+	ClearMaxAccess bool
 }

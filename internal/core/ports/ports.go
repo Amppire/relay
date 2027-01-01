@@ -44,6 +44,8 @@ type Repository interface {
 	GetResourceByID(ctx context.Context, id uuid.UUID) (*domain.Resource, error)
 	IncrementAccessCount(ctx context.Context, resourceID uuid.UUID) error
 	DeleteLink(ctx context.Context, workspaceID, id uuid.UUID) (uuid.UUID, string, error)
+	GetLinkByID(ctx context.Context, workspaceID, id uuid.UUID) (*domain.LinkItem, error)
+	UpdateLink(ctx context.Context, workspaceID, id uuid.UUID, patch domain.LinkPatch) (uuid.UUID, string, error)
 	ListLinks(ctx context.Context, workspaceID uuid.UUID) ([]domain.LinkItem, error)
 
 	// Users & Sessions
@@ -66,12 +68,13 @@ type Repository interface {
 	// Webhooks
 	CreateWebhook(ctx context.Context, webhook *domain.Webhook) error
 	ListWebhooks(ctx context.Context, workspaceID uuid.UUID) ([]domain.Webhook, error)
+	DeleteWebhook(ctx context.Context, workspaceID, id uuid.UUID) error
 
 	// Policies
 	CreatePolicy(ctx context.Context, policy *domain.Policy) error
 	GetPolicyByID(ctx context.Context, id uuid.UUID) (*domain.Policy, error)
 	ListPolicies(ctx context.Context, workspaceID uuid.UUID) ([]domain.Policy, error)
-	DeletePolicy(ctx context.Context, id uuid.UUID) error
+	DeletePolicy(ctx context.Context, workspaceID, id uuid.UUID) error
 
 	// API Keys
 	CreateAPIKey(ctx context.Context, key *domain.APIKey) error
@@ -85,6 +88,7 @@ type Repository interface {
 
 	// Analytics
 	RecordAnalyticsEvents(ctx context.Context, events []domain.AnalyticsEvent) error
+	GetLinkStats(ctx context.Context, workspaceID, linkID uuid.UUID, recentLimit int) (*domain.LinkStats, error)
 }
 
 type Cache interface {
