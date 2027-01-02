@@ -114,6 +114,26 @@ func (s *RequestService) SubmitSecretToPortal(ctx context.Context, hostname, slu
 	return s.repo.FulfillRequest(ctx, res.ID, payload, encKey, nonce)
 }
 
+func (s *RequestService) GetPortal(ctx context.Context, hostname, slug string) (*domain.RequestResource, error) {
+	d, err := s.repo.GetDomainByHostname(ctx, hostname)
+	if err != nil {
+		_, def, defErr := s.repo.GetOrCreateDefaultWorkspace(ctx)
+		if defErr != nil {
+			return nil, domain.ErrNotFound
+		}
+		d = def
+	}
+
+	res, _, reqRes, err := s.repo.ResolveRequest(ctx, d.ID, slug)
+	if err != nil {
+		return nil, err
+	}
+	if err := res.IsAccessible(time.Now().UTC()); err != nil {
+		return nil, err
+	}
+	return reqRes, nil
+}
+
 func (s *RequestService) GetFulfilledData(ctx context.Context, hostname, slug string) (*domain.RequestResource, error) {
 	d, err := s.repo.GetDomainByHostname(ctx, hostname)
 	if err != nil {
