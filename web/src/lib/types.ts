@@ -23,6 +23,8 @@ export interface LinkItem {
   link_id: string
   resource_id: string
   slug: string
+  hostname?: string
+  url?: string
   type: 'redirect' | 'paste' | 'secret' | 'file' | 'request'
   destination_url?: string
   enabled: boolean
@@ -199,10 +201,56 @@ export interface AuditEvent {
   workspace_id: string
   actor_id?: string
   actor_type: string
+  actor_name?: string
+  actor_email?: string
   action: string
   resource_id?: string
   ip?: string
   user_agent?: string
   metadata?: Record<string, unknown>
+  created_at: string
+}
+
+export interface UploadFileResponse {
+  link_id: string
+  slug: string
+  url: string
+  filename: string
+}
+
+export interface CreateRequestPortalRequest {
+  public_key: string
+  title?: string
+  slug?: string
+  expires_at?: string
+}
+
+export interface RequestPortalInfo {
+  resource_id: string
+  public_key: string
+  fulfilled: boolean
+  submitted_at?: string
+  encrypted_payload?: string
+  encrypted_key?: string
+  nonce?: string
+}
+
+export type WorkspaceRole = 'owner' | 'admin' | 'editor' | 'viewer' | 'auditor'
+
+export interface WorkspaceMember {
+  id: string
+  workspace_id: string
+  user_id: string
+  email: string
+  name: string
+  role: WorkspaceRole
+  created_at: string
+}
+
+export interface CustomDomain {
+  id: string
+  workspace_id: string
+  hostname: string
+  is_default: boolean
   created_at: string
 }

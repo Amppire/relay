@@ -17,6 +17,10 @@ export default defineConfig({
         target: apiTarget,
         changeOrigin: true,
       },
+      '/f': {
+        target: apiTarget,
+        changeOrigin: true,
+      },
     },
   },
 })
