@@ -4,10 +4,12 @@ import { api, APIError } from '../lib/api'
 import { decryptSecret, encryptSecret } from '../lib/crypto'
 import { CopyButton } from './CopyButton'
 
+const inputCls =
+  'w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-indigo-600 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 dark:border-slate-600 dark:bg-slate-900 dark:text-slate-100 dark:placeholder:text-slate-400'
+
 export function SecretsView() {
   const [tab, setTab] = useState<'create' | 'decrypt'>('create')
 
-  // Create state
   const [plaintext, setPlaintext] = useState('')
   const [title, setTitle] = useState('')
   const [burnAfterRead, setBurnAfterRead] = useState(true)
@@ -16,7 +18,6 @@ export function SecretsView() {
   const [secretURL, setSecretURL] = useState('')
   const [createError, setCreateError] = useState('')
 
-  // Decrypt state
   const [inputURL, setInputURL] = useState('')
   const [decrypting, setDecrypting] = useState(false)
   const [decryptedText, setDecryptedText] = useState('')
@@ -89,19 +90,21 @@ export function SecretsView() {
   return (
     <div className="max-w-3xl space-y-6">
       <div>
-        <h2 className="text-xl font-semibold text-zinc-100">Zero-Knowledge Secrets</h2>
-        <p className="text-sm text-zinc-400">
+        <h2 className="text-xl font-semibold text-slate-900 dark:text-slate-100">Zero-Knowledge Secrets</h2>
+        <p className="text-sm text-slate-600 dark:text-slate-300">
           Encrypted locally in your browser with AES-256-GCM. The decryption key stays in the URL{' '}
-          <code className="text-zinc-300">#fragment</code> and is never sent to Relay.
+          <code className="font-mono text-slate-800 dark:text-slate-200">#fragment</code> and is never sent to Relay.
         </p>
       </div>
 
-      <div className="inline-flex rounded-lg border border-zinc-800 bg-zinc-900 p-1 text-xs">
+      <div className="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-1 text-xs dark:border-slate-700 dark:bg-slate-800">
         <button
           type="button"
           onClick={() => setTab('create')}
           className={`flex items-center gap-1.5 rounded-md px-3 py-1.5 font-medium transition cursor-pointer ${
-            tab === 'create' ? 'bg-zinc-800 text-zinc-100' : 'text-zinc-400 hover:text-zinc-200'
+            tab === 'create'
+              ? 'bg-white text-slate-900 shadow-2xs dark:bg-slate-700 dark:text-white'
+              : 'text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white'
           }`}
         >
           <Lock className="h-3.5 w-3.5" />
@@ -111,7 +114,9 @@ export function SecretsView() {
           type="button"
           onClick={() => setTab('decrypt')}
           className={`flex items-center gap-1.5 rounded-md px-3 py-1.5 font-medium transition cursor-pointer ${
-            tab === 'decrypt' ? 'bg-zinc-800 text-zinc-100' : 'text-zinc-400 hover:text-zinc-200'
+            tab === 'decrypt'
+              ? 'bg-white text-slate-900 shadow-2xs dark:bg-slate-700 dark:text-white'
+              : 'text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white'
           }`}
         >
           <Unlock className="h-3.5 w-3.5" />
@@ -122,71 +127,77 @@ export function SecretsView() {
       {tab === 'create' ? (
         <div className="space-y-4">
           {secretURL && (
-            <div className="space-y-2 rounded-xl border border-amber-500/30 bg-amber-500/10 p-4 text-sm text-amber-200">
-              <div className="flex items-center gap-2 font-medium text-amber-300">
+            <div className="space-y-2 rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-900 dark:border-amber-500/40 dark:bg-amber-500/15 dark:text-amber-100">
+              <div className="flex items-center gap-2 font-medium text-amber-800 dark:text-amber-300">
                 <ShieldAlert className="h-4 w-4" />
                 Copy this link now — the encryption key is not stored on the server.
               </div>
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-zinc-950/70 p-2.5">
-                <code className="break-all font-mono text-xs text-amber-100">{secretURL}</code>
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-white p-2.5 dark:border-amber-500/30 dark:bg-slate-900">
+                <code className="break-all font-mono text-xs text-slate-900 dark:text-amber-100">{secretURL}</code>
                 <CopyButton value={secretURL} label="Copy secret URL" />
               </div>
             </div>
           )}
 
           {createError && (
-            <div className="rounded-xl border border-red-500/30 bg-red-500/10 px-4 py-3 text-xs text-red-300">
+            <div className="rounded-xl border border-red-300 bg-red-50 px-4 py-3 text-xs text-red-700 dark:border-red-500/40 dark:bg-red-500/15 dark:text-red-200">
               {createError}
             </div>
           )}
 
           <form
             onSubmit={handleCreateSecret}
-            className="space-y-4 rounded-xl border border-zinc-800 bg-zinc-900/60 p-5"
+            className="space-y-4 rounded-xl border border-slate-200 bg-white p-5 shadow-xs dark:border-slate-700 dark:bg-slate-800"
           >
             <div>
-              <label className="mb-1 block text-xs font-medium text-zinc-400">Secret Payload</label>
+              <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                Secret Payload
+              </label>
               <textarea
                 required
                 rows={6}
                 value={plaintext}
                 onChange={(e) => setPlaintext(e.target.value)}
                 placeholder="API tokens, credentials, recovery keys..."
-                className="w-full rounded-lg border border-zinc-800 bg-zinc-950 p-3 font-mono text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-indigo-500 focus:outline-none"
+                className="w-full rounded-lg border border-slate-300 bg-slate-50 p-3 font-mono text-xs text-slate-900 placeholder:text-slate-400 focus:border-indigo-600 focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/20 dark:border-slate-600 dark:bg-slate-900 dark:text-slate-100 dark:placeholder:text-slate-400"
               />
             </div>
 
             <div className="grid gap-4 sm:grid-cols-2">
               <div>
-                <label className="mb-1 block text-xs font-medium text-zinc-400">Label (optional)</label>
+                <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  Label (optional)
+                </label>
                 <input
                   type="text"
                   value={title}
                   onChange={(e) => setTitle(e.target.value)}
                   placeholder="Production DB Password"
-                  className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-indigo-500 focus:outline-none"
+                  className={inputCls}
                 />
               </div>
               <div>
-                <label className="mb-1 block text-xs font-medium text-zinc-400">Expires In (hours)</label>
+                <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  Expires In (hours)
+                </label>
                 <input
                   type="number"
                   min={1}
                   value={expiresHours}
                   onChange={(e) => setExpiresHours(e.target.value)}
-                  className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 focus:border-indigo-500 focus:outline-none"
+                  className={inputCls}
                 />
               </div>
             </div>
 
-            <label className="flex items-center gap-2.5 text-sm text-zinc-300 cursor-pointer">
+            <label className="flex items-center gap-2.5 text-sm text-slate-700 dark:text-slate-200 cursor-pointer">
               <input
                 type="checkbox"
                 checked={burnAfterRead}
                 onChange={(e) => setBurnAfterRead(e.target.checked)}
-                className="h-4 w-4 rounded border-zinc-700 bg-zinc-950 accent-indigo-600"
+                className="h-4 w-4 rounded accent-indigo-600"
               />
-              <Flame className="h-4 w-4 text-orange-400" />
+              <Flame className="h-4 w-4 text-orange-500" />
               <span>Burn after first read (atomic one-time retrieval)</span>
             </label>
 
@@ -194,7 +205,7 @@ export function SecretsView() {
               <button
                 type="submit"
                 disabled={creating}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-50 cursor-pointer"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-medium text-white shadow-xs hover:bg-indigo-700 disabled:opacity-50 cursor-pointer"
               >
                 <Lock className="h-3.5 w-3.5" />
                 {creating ? 'Encrypting...' : 'Encrypt in browser & create link'}
@@ -205,18 +216,18 @@ export function SecretsView() {
       ) : (
         <div className="space-y-4">
           {decryptError && (
-            <div className="rounded-xl border border-red-500/30 bg-red-500/10 px-4 py-3 text-xs text-red-300">
+            <div className="rounded-xl border border-red-300 bg-red-50 px-4 py-3 text-xs text-red-700 dark:border-red-500/40 dark:bg-red-500/15 dark:text-red-200">
               {decryptError}
             </div>
           )}
 
           <form
             onSubmit={handleDecryptSecret}
-            className="space-y-4 rounded-xl border border-zinc-800 bg-zinc-900/60 p-5"
+            className="space-y-4 rounded-xl border border-slate-200 bg-white p-5 shadow-xs dark:border-slate-700 dark:bg-slate-800"
           >
             <div>
-              <label className="mb-1 block text-xs font-medium text-zinc-400">
-                Full Secret Link (including <code className="text-zinc-300">#key</code>)
+              <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                Full Secret Link (including <code className="font-mono">#key</code>)
               </label>
               <input
                 type="url"
@@ -224,14 +235,14 @@ export function SecretsView() {
                 value={inputURL}
                 onChange={(e) => setInputURL(e.target.value)}
                 placeholder="https://relay.company.com/s/abc123#..."
-                className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-indigo-500 focus:outline-none"
+                className={`${inputCls} font-mono text-xs`}
               />
             </div>
             <div className="flex justify-end">
               <button
                 type="submit"
                 disabled={decrypting}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-50 cursor-pointer"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-medium text-white shadow-xs hover:bg-indigo-700 disabled:opacity-50 cursor-pointer"
               >
                 <Unlock className="h-3.5 w-3.5" />
                 {decrypting ? 'Fetching & Decrypting...' : 'Fetch & Decrypt Locally'}
@@ -240,14 +251,14 @@ export function SecretsView() {
           </form>
 
           {decryptedText && (
-            <div className="space-y-2 rounded-xl border border-emerald-500/30 bg-zinc-900 p-4">
+            <div className="space-y-2 rounded-xl border border-emerald-300 bg-white p-4 shadow-xs dark:border-emerald-500/40 dark:bg-slate-800">
               <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold uppercase tracking-wider text-emerald-400">
+                <span className="text-xs font-semibold uppercase tracking-wider text-emerald-700 dark:text-emerald-400">
                   Decrypted Plaintext
                 </span>
                 <CopyButton value={decryptedText} label="Copy plaintext" />
               </div>
-              <pre className="overflow-x-auto rounded-lg bg-zinc-950 p-3 font-mono text-xs text-zinc-100">
+              <pre className="overflow-x-auto rounded-lg border border-slate-200 bg-slate-50 p-3 font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100">
                 {decryptedText}
               </pre>
             </div>
