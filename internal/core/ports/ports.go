@@ -33,6 +33,15 @@ type Repository interface {
 	// Workspace & Domain
 	GetOrCreateDefaultWorkspace(ctx context.Context) (*domain.Workspace, *domain.Domain, error)
 	GetDomainByHostname(ctx context.Context, hostname string) (*domain.Domain, error)
+	ListDomains(ctx context.Context, workspaceID uuid.UUID) ([]domain.Domain, error)
+	CreateDomain(ctx context.Context, d *domain.Domain) error
+	DeleteDomain(ctx context.Context, workspaceID, id uuid.UUID) error
+
+	// Workspace Members
+	ListWorkspaceMembers(ctx context.Context, workspaceID uuid.UUID) ([]domain.WorkspaceMemberDetail, error)
+	AddWorkspaceMemberByEmail(ctx context.Context, workspaceID uuid.UUID, email string, role domain.Role) (*domain.WorkspaceMemberDetail, error)
+	UpdateWorkspaceMemberRole(ctx context.Context, workspaceID, memberID uuid.UUID, role domain.Role) error
+	RemoveWorkspaceMember(ctx context.Context, workspaceID, memberID uuid.UUID) error
 
 	// Resource & Links
 	CreateRedirectLink(ctx context.Context, res *domain.Resource, link *domain.ResourceLink, redir *domain.RedirectResource) error

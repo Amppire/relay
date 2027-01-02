@@ -114,6 +114,8 @@ type LinkItem struct {
 	LinkID         uuid.UUID  `json:"link_id"`
 	ResourceID     uuid.UUID  `json:"resource_id"`
 	Slug           string     `json:"slug"`
+	Hostname       string     `json:"hostname,omitempty"`
+	URL            string     `json:"url"`
 	Type           string     `json:"type"`
 	DestinationURL string     `json:"destination_url,omitempty"`
 	Enabled        bool       `json:"enabled"`

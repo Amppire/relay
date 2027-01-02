@@ -11,8 +11,10 @@ import (
 )
 
 var (
-	ErrInvalidAPIKey = errors.New("invalid or revoked API key")
+	ErrInvalidAPIKey     = errors.New("invalid or revoked API key")
 	ErrInsufficientScope = errors.New("insufficient API key scope")
+	ErrLastOwner         = errors.New("cannot remove or demote the last workspace owner")
+	ErrDefaultDomain     = errors.New("cannot delete the default workspace domain")
 )
 
 type Role string
@@ -77,6 +79,25 @@ type WorkspaceMember struct {
 	UserID      uuid.UUID `json:"user_id"`
 	Role        Role      `json:"role"`
 	CreatedAt   time.Time `json:"created_at"`
+}
+
+type WorkspaceMemberDetail struct {
+	ID          uuid.UUID `json:"id"`
+	WorkspaceID uuid.UUID `json:"workspace_id"`
+	UserID      uuid.UUID `json:"user_id"`
+	Email       string    `json:"email"`
+	Name        string    `json:"name"`
+	Role        Role      `json:"role"`
+	CreatedAt   time.Time `json:"created_at"`
+}
+
+func IsValidRole(role Role) bool {
+	switch role {
+	case RoleOwner, RoleAdmin, RoleEditor, RoleViewer, RoleAuditor:
+		return true
+	default:
+		return false
+	}
 }
 
 type APIKey struct {
@@ -158,6 +179,8 @@ type AuditEvent struct {
 	WorkspaceID uuid.UUID         `json:"workspace_id"`
 	ActorID     *uuid.UUID        `json:"actor_id,omitempty"`
 	ActorType   string            `json:"actor_type"` // "user", "api_key", "system"
+	ActorName   string            `json:"actor_name,omitempty"`
+	ActorEmail  string            `json:"actor_email,omitempty"`
 	Action      string            `json:"action"`     // "link.create", "paste.create", etc.
 	ResourceID  *uuid.UUID        `json:"resource_id,omitempty"`
 	IP          string            `json:"ip,omitempty"`
