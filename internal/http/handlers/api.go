@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"mime"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -110,6 +111,7 @@ type APIHandler struct {
 	auditService      *services.AuditService
 	sessionService    *services.SessionService
 	oidcService       *services.OIDCService
+	workspaceService  *services.WorkspaceService
 }
 
 func (h *APIHandler) SetOIDCService(oidc *services.OIDCService) {
@@ -508,10 +510,20 @@ func (h *APIHandler) UploadFile(w http.ResponseWriter, r *http.Request) {
 		filename = "encrypted.bin"
 	}
 
+	var nonce []byte
+	if nonceHeader := r.Header.Get("X-Relay-Nonce"); nonceHeader != "" {
+		if decoded, err := base64.StdEncoding.DecodeString(nonceHeader); err == nil {
+			nonce = decoded
+		}
+	}
+	burnAfterRead := strings.EqualFold(r.Header.Get("X-Relay-Burn-After-Read"), "true")
+
 	link, shareURL, err := h.fileService.UploadEncryptedFile(r.Context(), services.CreateFileRequest{
-		WorkspaceID: wsID,
-		Filename:    filename,
-		ContentType: r.Header.Get("Content-Type"),
+		WorkspaceID:      wsID,
+		Filename:         filename,
+		ContentType:      r.Header.Get("Content-Type"),
+		Nonce:            nonce,
+		DestroyAfterRead: burnAfterRead,
 	}, r.Body, actorID)
 	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
@@ -564,7 +576,10 @@ func (h *APIHandler) DownloadFile(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"%s\"", safeFilename))
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("X-Relay-Filename", safeFilename)
+	w.Header().Set("X-Relay-Nonce", base64.StdEncoding.EncodeToString(fileMeta.Nonce))
 	w.Header().Set("X-Relay-Checksum", fileMeta.SHA256Hash)
+	w.Header().Set("Access-Control-Expose-Headers", "X-Relay-Nonce, X-Relay-Filename, X-Relay-Checksum, Content-Disposition")
 	w.WriteHeader(http.StatusOK)
 	_, _ = io.Copy(w, rc)
 }
@@ -597,6 +612,45 @@ func (h *APIHandler) CreateRequestPortal(w http.ResponseWriter, r *http.Request)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
 	_ = json.NewEncoder(w).Encode(map[string]string{"url": url})
+}
+
+// GET /api/v1/requests/{slug} (fetch portal public key or fulfilled encrypted payload)
+func (h *APIHandler) GetRequestPortal(w http.ResponseWriter, r *http.Request) {
+	slug := chi.URLParam(r, "slug")
+	if slug == "" {
+		http.NotFound(w, r)
+		return
+	}
+
+	hostname := r.Host
+	if strings.Contains(hostname, ":") {
+		hostname = strings.Split(hostname, ":")[0]
+	}
+
+	reqRes, err := h.requestService.GetPortal(r.Context(), hostname, slug)
+	if err != nil {
+		if errors.Is(err, domain.ErrNotFound) || errors.Is(err, domain.ErrExpired) {
+			http.NotFound(w, r)
+			return
+		}
+		http.Error(w, `{"error":"internal server error"}`, http.StatusInternalServerError)
+		return
+	}
+
+	resp := map[string]any{
+		"resource_id": reqRes.ResourceID,
+		"public_key":  reqRes.PublicKey,
+		"fulfilled":   reqRes.IsFulfilled(),
+	}
+	if reqRes.IsFulfilled() {
+		resp["submitted_at"] = reqRes.SubmittedAt
+		resp["encrypted_payload"] = base64.StdEncoding.EncodeToString(reqRes.EncryptedPayload)
+		resp["encrypted_key"] = base64.StdEncoding.EncodeToString(reqRes.EncryptedKey)
+		resp["nonce"] = base64.StdEncoding.EncodeToString(reqRes.Nonce)
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(resp)
 }
 
 // POST /api/v1/requests/{slug}/fulfill (recipient drops credentials)
@@ -696,10 +750,10 @@ func (h *APIHandler) RedirectHandler(w http.ResponseWriter, r *http.Request) {
 
 	clientIP := r.RemoteAddr
 	if fwd := r.Header.Get("X-Forwarded-For"); fwd != "" {
-		clientIP = strings.Split(fwd, ",")[0]
+		clientIP = strings.TrimSpace(strings.Split(fwd, ",")[0])
 	}
-	if strings.Contains(clientIP, ":") {
-		clientIP = strings.Split(clientIP, ":")[0]
+	if host, _, err := net.SplitHostPort(clientIP); err == nil {
+		clientIP = host
 	}
 
 	userAgent := r.UserAgent()
@@ -721,6 +775,7 @@ func (h *APIHandler) RedirectHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
 	http.Redirect(w, r, dest, code)
 }
 
