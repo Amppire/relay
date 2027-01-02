@@ -27,6 +27,7 @@ go.work.sum
 *.db
 *.db-journal
 *.db-wal
+*.db-shm
 data/
 
 # Environment files
@@ -37,3 +38,8 @@ data/
 .idea/
 .vscode/
 *.swp
+
+# Web frontend
+web/node_modules/
+web/dist/
+*.tsbuildinfo

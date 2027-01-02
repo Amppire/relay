@@ -84,6 +84,7 @@ func RunServer(cfg Config) error {
 		authService, auditService, sessionService,
 	)
 	apiHandler.SetOIDCService(services.NewOIDCServiceFromEnv())
+	apiHandler.SetWorkspaceService(services.NewWorkspaceService(repo))
 
 	r := chi.NewRouter()
 	r.Use(security.PreservePeerIP)
@@ -140,6 +141,7 @@ func RunServer(cfg Config) error {
 		// Encrypted Files & Asymmetric Requests
 		r.Post("/files", apiHandler.UploadFile)
 		r.Post("/requests", apiHandler.CreateRequestPortal)
+		r.Get("/requests/{slug}", apiHandler.GetRequestPortal)
 		r.Post("/requests/{slug}/fulfill", apiHandler.FulfillRequest)
 
 		// Access Policies & Webhooks
@@ -157,6 +159,16 @@ func RunServer(cfg Config) error {
 
 		// Audit logs
 		r.With(authMw.RequireScope("audit:read")).Get("/audit", apiHandler.ListAuditLogs)
+
+		// Workspace members & custom domains
+		r.With(authMw.RequireScope("workspace:read")).Get("/workspace/members", apiHandler.ListWorkspaceMembers)
+		r.With(authMw.RequireScope("workspace:write")).Post("/workspace/members", apiHandler.AddWorkspaceMember)
+		r.With(authMw.RequireScope("workspace:write")).Patch("/workspace/members/{id}", apiHandler.UpdateWorkspaceMemberRole)
+		r.With(authMw.RequireScope("workspace:write")).Delete("/workspace/members/{id}", apiHandler.RemoveWorkspaceMember)
+
+		r.With(authMw.RequireScope("domain:read")).Get("/domains", apiHandler.ListDomains)
+		r.With(authMw.RequireScope("domain:write")).Post("/domains", apiHandler.CreateDomain)
+		r.With(authMw.RequireScope("domain:write")).Delete("/domains/{id}", apiHandler.DeleteDomain)
 	})
 
 	// Download encrypted file stream

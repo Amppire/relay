@@ -260,12 +260,43 @@ func (s *LinkService) ResolveAndTrack(ctx context.Context, hostname, slug string
 	return dest, resolved.Redirect.RedirectCode, nil
 }
 
+func (s *LinkService) formatLinkURL(item *domain.LinkItem) string {
+	base := s.defaultBaseURL
+	if item.Hostname != "" && item.Hostname != "localhost" {
+		base = "https://" + item.Hostname
+	}
+	switch domain.ResourceType(item.Type) {
+	case domain.ResourceTypePaste:
+		return fmt.Sprintf("%s/p/%s", base, item.Slug)
+	case domain.ResourceTypeFile:
+		return fmt.Sprintf("%s/f/%s", base, item.Slug)
+	case domain.ResourceTypeSecret:
+		return fmt.Sprintf("%s/s/%s", base, item.Slug)
+	case domain.ResourceTypeRequest:
+		return fmt.Sprintf("%s/r/%s", base, item.Slug)
+	default:
+		return fmt.Sprintf("%s/%s", base, item.Slug)
+	}
+}
+
 func (s *LinkService) ListLinks(ctx context.Context, workspaceID uuid.UUID) ([]domain.LinkItem, error) {
-	return s.repo.ListLinks(ctx, workspaceID)
+	items, err := s.repo.ListLinks(ctx, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	for i := range items {
+		items[i].URL = s.formatLinkURL(&items[i])
+	}
+	return items, nil
 }
 
 func (s *LinkService) GetLink(ctx context.Context, workspaceID, linkID uuid.UUID) (*domain.LinkItem, error) {
-	return s.repo.GetLinkByID(ctx, workspaceID, linkID)
+	item, err := s.repo.GetLinkByID(ctx, workspaceID, linkID)
+	if err != nil {
+		return nil, err
+	}
+	item.URL = s.formatLinkURL(item)
+	return item, nil
 }
 
 type UpdateLinkRequest struct {
@@ -308,10 +339,13 @@ func (s *LinkService) UpdateLink(ctx context.Context, workspaceID, linkID uuid.U
 		s.cache.Delete(ctx, cacheKey)
 	}
 
-	return s.repo.GetLinkByID(ctx, workspaceID, linkID)
+	return s.GetLink(ctx, workspaceID, linkID)
 }
 
 func (s *LinkService) GetLinkStats(ctx context.Context, workspaceID, linkID uuid.UUID, recentLimit int) (*domain.LinkStats, error) {
+	if s.analyticsBuffer != nil {
+		_ = s.analyticsBuffer.Flush(ctx)
+	}
 	return s.repo.GetLinkStats(ctx, workspaceID, linkID, recentLimit)
 }
 

@@ -1437,23 +1437,24 @@ func (r *SQLiteRepository) GetLinkByID(ctx context.Context, workspaceID, id uuid
 
 	row := r.db.QueryRowContext(ctx, `
 		SELECT
-			l.id, l.resource_id, l.slug, res.type, COALESCE(red.destination_url, ''),
+			l.id, l.resource_id, l.slug, d.hostname, res.type, COALESCE(red.destination_url, ''),
 			l.enabled, res.access_count, res.max_accesses, res.expires_at, l.created_at
 		FROM resource_links l
 		JOIN resources res ON res.id = l.resource_id
+		JOIN domains d ON d.id = l.domain_id
 		LEFT JOIN redirect_resources red ON red.resource_id = res.id
 		WHERE l.id = ? AND res.workspace_id = ?
 	`, id.String(), workspaceID.String())
 
 	var (
-		lid, rid, slug, resType, dest string
-		enabled                       bool
-		accessCount                   int64
-		maxAccess                     *int64
-		expiresAt                     *time.Time
-		createdAt                     time.Time
+		lid, rid, slug, hostname, resType, dest string
+		enabled                                 bool
+		accessCount                             int64
+		maxAccess                               *int64
+		expiresAt                               *time.Time
+		createdAt                               time.Time
 	)
-	if err := row.Scan(&lid, &rid, &slug, &resType, &dest, &enabled, &accessCount, &maxAccess, &expiresAt, &createdAt); err != nil {
+	if err := row.Scan(&lid, &rid, &slug, &hostname, &resType, &dest, &enabled, &accessCount, &maxAccess, &expiresAt, &createdAt); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, domain.ErrNotFound
 		}
@@ -1466,6 +1467,7 @@ func (r *SQLiteRepository) GetLinkByID(ctx context.Context, workspaceID, id uuid
 		LinkID:         plid,
 		ResourceID:     prid,
 		Slug:           slug,
+		Hostname:       hostname,
 		Type:           resType,
 		DestinationURL: dest,
 		Enabled:        enabled,
@@ -1557,10 +1559,11 @@ func (r *SQLiteRepository) ListLinks(ctx context.Context, workspaceID uuid.UUID)
 
 	rows, err := r.db.QueryContext(ctx, `
 		SELECT 
-			l.id, l.resource_id, l.slug, res.type, COALESCE(red.destination_url, ''),
+			l.id, l.resource_id, l.slug, d.hostname, res.type, COALESCE(red.destination_url, ''),
 			l.enabled, res.access_count, res.max_accesses, res.expires_at, l.created_at
 		FROM resource_links l
 		JOIN resources res ON res.id = l.resource_id
+		JOIN domains d ON d.id = l.domain_id
 		LEFT JOIN redirect_resources red ON red.resource_id = res.id
 		WHERE res.workspace_id = ?
 		ORDER BY l.created_at DESC
@@ -1573,14 +1576,14 @@ func (r *SQLiteRepository) ListLinks(ctx context.Context, workspaceID uuid.UUID)
 	var items []domain.LinkItem
 	for rows.Next() {
 		var (
-			lid, rid, slug, resType, dest string
-			enabled                       bool
-			accessCount                   int64
-			maxAccess                     *int64
-			expiresAt                     *time.Time
-			createdAt                     time.Time
+			lid, rid, slug, hostname, resType, dest string
+			enabled                                 bool
+			accessCount                             int64
+			maxAccess                               *int64
+			expiresAt                               *time.Time
+			createdAt                               time.Time
 		)
-		if err := rows.Scan(&lid, &rid, &slug, &resType, &dest, &enabled, &accessCount, &maxAccess, &expiresAt, &createdAt); err != nil {
+		if err := rows.Scan(&lid, &rid, &slug, &hostname, &resType, &dest, &enabled, &accessCount, &maxAccess, &expiresAt, &createdAt); err != nil {
 			return nil, err
 		}
 		plid, _ := uuid.Parse(lid)
@@ -1590,6 +1593,7 @@ func (r *SQLiteRepository) ListLinks(ctx context.Context, workspaceID uuid.UUID)
 			LinkID:         plid,
 			ResourceID:     prid,
 			Slug:           slug,
+			Hostname:       hostname,
 			Type:           resType,
 			DestinationURL: dest,
 			Enabled:        enabled,
@@ -2007,10 +2011,15 @@ func (r *SQLiteRepository) RecordAuditEvent(ctx context.Context, event *domain.A
 
 func (r *SQLiteRepository) ListAuditEvents(ctx context.Context, workspaceID uuid.UUID, limit int) ([]domain.AuditEvent, error) {
 	rows, err := r.db.QueryContext(ctx, `
-		SELECT id, workspace_id, actor_id, actor_type, action, resource_id, ip, user_agent, metadata, created_at
-		FROM audit_events
-		WHERE workspace_id = ?
-		ORDER BY created_at DESC
+		SELECT
+			a.id, a.workspace_id, a.actor_id, a.actor_type,
+			COALESCE(u.name, k.name, ''), COALESCE(u.email, ''),
+			a.action, a.resource_id, a.ip, a.user_agent, a.metadata, a.created_at
+		FROM audit_events a
+		LEFT JOIN users u ON u.id = a.actor_id
+		LEFT JOIN api_keys k ON k.id = a.actor_id
+		WHERE a.workspace_id = ?
+		ORDER BY a.created_at DESC
 		LIMIT ?
 	`, workspaceID.String(), limit)
 	if err != nil {
@@ -2020,11 +2029,11 @@ func (r *SQLiteRepository) ListAuditEvents(ctx context.Context, workspaceID uuid
 
 	var events []domain.AuditEvent
 	for rows.Next() {
-		var id, wsID, actorType, action, metaStr string
+		var id, wsID, actorType, actorName, actorEmail, action, metaStr string
 		var actorID, resID, ip, ua *string
 		var created time.Time
 
-		if err := rows.Scan(&id, &wsID, &actorID, &actorType, &action, &resID, &ip, &ua, &metaStr, &created); err != nil {
+		if err := rows.Scan(&id, &wsID, &actorID, &actorType, &actorName, &actorEmail, &action, &resID, &ip, &ua, &metaStr, &created); err != nil {
 			return nil, err
 		}
 
@@ -2058,6 +2067,8 @@ func (r *SQLiteRepository) ListAuditEvents(ctx context.Context, workspaceID uuid
 			WorkspaceID: pwid,
 			ActorID:     parsedActorID,
 			ActorType:   actorType,
+			ActorName:   actorName,
+			ActorEmail:  actorEmail,
 			Action:      action,
 			ResourceID:  parsedResID,
 			IP:          ipStr,
@@ -2071,4 +2082,203 @@ func (r *SQLiteRepository) ListAuditEvents(ctx context.Context, workspaceID uuid
 
 func stringsContains(s, substr string) bool {
 	return strings.Contains(s, substr)
+}
+
+func (r *SQLiteRepository) ListWorkspaceMembers(ctx context.Context, workspaceID uuid.UUID) ([]domain.WorkspaceMemberDetail, error) {
+	rows, err := r.db.QueryContext(ctx, `
+		SELECT wm.id, wm.workspace_id, wm.user_id, u.email, u.name, wm.role, wm.created_at
+		FROM workspace_members wm
+		JOIN users u ON u.id = wm.user_id
+		WHERE wm.workspace_id = ?
+		ORDER BY wm.created_at ASC
+	`, workspaceID.String())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var members []domain.WorkspaceMemberDetail
+	for rows.Next() {
+		var id, wsID, userID, email, name, role string
+		var created time.Time
+		if err := rows.Scan(&id, &wsID, &userID, &email, &name, &role, &created); err != nil {
+			return nil, err
+		}
+		pid, _ := uuid.Parse(id)
+		pws, _ := uuid.Parse(wsID)
+		puid, _ := uuid.Parse(userID)
+		members = append(members, domain.WorkspaceMemberDetail{
+			ID:          pid,
+			WorkspaceID: pws,
+			UserID:      puid,
+			Email:       email,
+			Name:        name,
+			Role:        domain.Role(role),
+			CreatedAt:   created,
+		})
+	}
+	return members, rows.Err()
+}
+
+func (r *SQLiteRepository) AddWorkspaceMemberByEmail(ctx context.Context, workspaceID uuid.UUID, email string, role domain.Role) (*domain.WorkspaceMemberDetail, error) {
+	var userID, name string
+	err := r.db.QueryRowContext(ctx, `SELECT id, name FROM users WHERE email = ?`, email).Scan(&userID, &name)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, domain.ErrNotFound
+		}
+		return nil, err
+	}
+
+	id := uuid.New()
+	now := time.Now().UTC()
+	_, err = r.db.ExecContext(ctx, `
+		INSERT INTO workspace_members (id, workspace_id, user_id, role, created_at)
+		VALUES (?, ?, ?, ?, ?)
+	`, id.String(), workspaceID.String(), userID, string(role), now)
+	if err != nil {
+		if isUniqueConstraintErr(err) {
+			return nil, domain.ErrAlreadyExists
+		}
+		return nil, err
+	}
+
+	puid, _ := uuid.Parse(userID)
+	return &domain.WorkspaceMemberDetail{
+		ID:          id,
+		WorkspaceID: workspaceID,
+		UserID:      puid,
+		Email:       email,
+		Name:        name,
+		Role:        role,
+		CreatedAt:   now,
+	}, nil
+}
+
+func (r *SQLiteRepository) UpdateWorkspaceMemberRole(ctx context.Context, workspaceID, memberID uuid.UUID, role domain.Role) error {
+	var currentRole string
+	err := r.db.QueryRowContext(ctx, `
+		SELECT role FROM workspace_members WHERE id = ? AND workspace_id = ?
+	`, memberID.String(), workspaceID.String()).Scan(&currentRole)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return domain.ErrNotFound
+		}
+		return err
+	}
+
+	if currentRole == string(domain.RoleOwner) && role != domain.RoleOwner {
+		var ownerCount int
+		if err := r.db.QueryRowContext(ctx, `
+			SELECT COUNT(*) FROM workspace_members WHERE workspace_id = ? AND role = 'owner'
+		`, workspaceID.String()).Scan(&ownerCount); err != nil {
+			return err
+		}
+		if ownerCount <= 1 {
+			return domain.ErrLastOwner
+		}
+	}
+
+	_, err = r.db.ExecContext(ctx, `
+		UPDATE workspace_members SET role = ? WHERE id = ? AND workspace_id = ?
+	`, string(role), memberID.String(), workspaceID.String())
+	return err
+}
+
+func (r *SQLiteRepository) RemoveWorkspaceMember(ctx context.Context, workspaceID, memberID uuid.UUID) error {
+	var currentRole string
+	err := r.db.QueryRowContext(ctx, `
+		SELECT role FROM workspace_members WHERE id = ? AND workspace_id = ?
+	`, memberID.String(), workspaceID.String()).Scan(&currentRole)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return domain.ErrNotFound
+		}
+		return err
+	}
+
+	if currentRole == string(domain.RoleOwner) {
+		var ownerCount int
+		if err := r.db.QueryRowContext(ctx, `
+			SELECT COUNT(*) FROM workspace_members WHERE workspace_id = ? AND role = 'owner'
+		`, workspaceID.String()).Scan(&ownerCount); err != nil {
+			return err
+		}
+		if ownerCount <= 1 {
+			return domain.ErrLastOwner
+		}
+	}
+
+	_, err = r.db.ExecContext(ctx, `
+		DELETE FROM workspace_members WHERE id = ? AND workspace_id = ?
+	`, memberID.String(), workspaceID.String())
+	return err
+}
+
+func (r *SQLiteRepository) ListDomains(ctx context.Context, workspaceID uuid.UUID) ([]domain.Domain, error) {
+	rows, err := r.db.QueryContext(ctx, `
+		SELECT id, workspace_id, hostname, is_default, created_at
+		FROM domains
+		WHERE workspace_id = ?
+		ORDER BY is_default DESC, created_at ASC
+	`, workspaceID.String())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var domains []domain.Domain
+	for rows.Next() {
+		var id, wsID, hostname string
+		var isDefault bool
+		var created time.Time
+		if err := rows.Scan(&id, &wsID, &hostname, &isDefault, &created); err != nil {
+			return nil, err
+		}
+		pid, _ := uuid.Parse(id)
+		pws, _ := uuid.Parse(wsID)
+		domains = append(domains, domain.Domain{
+			ID:          pid,
+			WorkspaceID: pws,
+			Hostname:    hostname,
+			IsDefault:   isDefault,
+			CreatedAt:   created,
+		})
+	}
+	return domains, rows.Err()
+}
+
+func (r *SQLiteRepository) CreateDomain(ctx context.Context, d *domain.Domain) error {
+	_, err := r.db.ExecContext(ctx, `
+		INSERT INTO domains (id, workspace_id, hostname, is_default, created_at)
+		VALUES (?, ?, ?, ?, ?)
+	`, d.ID.String(), d.WorkspaceID.String(), d.Hostname, d.IsDefault, d.CreatedAt)
+	if err != nil {
+		if isUniqueConstraintErr(err) {
+			return domain.ErrAlreadyExists
+		}
+		return err
+	}
+	return nil
+}
+
+func (r *SQLiteRepository) DeleteDomain(ctx context.Context, workspaceID, id uuid.UUID) error {
+	var isDefault bool
+	err := r.db.QueryRowContext(ctx, `
+		SELECT is_default FROM domains WHERE id = ? AND workspace_id = ?
+	`, id.String(), workspaceID.String()).Scan(&isDefault)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return domain.ErrNotFound
+		}
+		return err
+	}
+	if isDefault {
+		return domain.ErrDefaultDomain
+	}
+
+	_, err = r.db.ExecContext(ctx, `
+		DELETE FROM domains WHERE id = ? AND workspace_id = ?
+	`, id.String(), workspaceID.String())
+	return err
 }

@@ -13,6 +13,7 @@ import (
 type AsyncBuffer struct {
 	repo          ports.Repository
 	ch            chan domain.AnalyticsEvent
+	flushCh       chan chan error
 	batchSize     int
 	flushInterval time.Duration
 	stopCh        chan struct{}
@@ -27,6 +28,7 @@ func NewAsyncBuffer(repo ports.Repository, bufferCap int, batchSize int, flushIn
 	b := &AsyncBuffer{
 		repo:          repo,
 		ch:            make(chan domain.AnalyticsEvent, bufferCap),
+		flushCh:       make(chan chan error, 16),
 		batchSize:     batchSize,
 		flushInterval: flushInterval,
 		stopCh:        make(chan struct{}),
@@ -54,17 +56,29 @@ func (b *AsyncBuffer) worker() {
 
 	batch := make([]domain.AnalyticsEvent, 0, b.batchSize)
 
-	flush := func() {
+	flush := func() error {
+		// Drain any queued events from the channel before writing
+		for {
+			select {
+			case item := <-b.ch:
+				batch = append(batch, item)
+			default:
+				goto write
+			}
+		}
+	write:
 		if len(batch) == 0 {
-			return
+			return nil
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 
-		if err := b.repo.RecordAnalyticsEvents(ctx, batch); err != nil {
+		err := b.repo.RecordAnalyticsEvents(ctx, batch)
+		if err != nil {
 			b.logger.Error("failed to record analytics events", "error", err, "count", len(batch))
 		}
 		batch = make([]domain.AnalyticsEvent, 0, b.batchSize)
+		return err
 	}
 
 	for {
@@ -72,27 +86,36 @@ func (b *AsyncBuffer) worker() {
 		case item := <-b.ch:
 			batch = append(batch, item)
 			if len(batch) >= b.batchSize {
-				flush()
+				_ = flush()
 			}
+		case done := <-b.flushCh:
+			done <- flush()
 		case <-ticker.C:
-			flush()
+			_ = flush()
 		case <-b.stopCh:
-			// Drain remaining
-			for {
-				select {
-				case item := <-b.ch:
-					batch = append(batch, item)
-				default:
-					flush()
-					return
-				}
-			}
+			_ = flush()
+			return
 		}
 	}
 }
 
+// Flush forces all currently buffered analytics events to be persisted synchronously.
 func (b *AsyncBuffer) Flush(ctx context.Context) error {
-	return nil
+	done := make(chan error, 1)
+	select {
+	case b.flushCh <- done:
+	case <-b.stopCh:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (b *AsyncBuffer) Close() error {
